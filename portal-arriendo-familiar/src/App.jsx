@@ -1099,7 +1099,7 @@ export default function App() {
                 Requisitos de Arriendo
               </h2>
               <p className="text-xs sm:text-sm text-slate-600">
-                Trato directo con la familia propietaria, sin cobro de comisión de corretaje:
+                Trato directo, sin cobro de comisión de corretaje:
               </p>
               <ul className="space-y-3">
                 {config.requirements.map((req, i) => (
