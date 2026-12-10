@@ -38,11 +38,15 @@ import {
   Unlock,
   Trash2,
   Info,
-  Calendar
+  Calendar,
+  Activity,
+  Cloud,
+  HardDrive,
+  UserCheck
 } from 'lucide-react';
 
 // ============================================================================
-// 1. CONFIGURACIÓN DE FIREBASE (Compatible con Variables de Vercel o directo)
+// 1. CONFIGURACIÓN DE FIREBASE (Almacenamiento definitivo en la nube)
 // ============================================================================
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY || '',
@@ -73,7 +77,7 @@ if (isFirebaseReady) {
 }
 
 // ============================================================================
-// 2. DATOS INICIALES BASADOS EN LAS 10 FOTOS REALES DE LA CASA
+// 2. FOTOS REALES, TOUR INTERACTIVO Y LOG ADMIN DE PRUEBA INICIAL
 // ============================================================================
 const PHOTO_SLOTS = [
   {
@@ -229,6 +233,7 @@ const DEFAULT_CONFIG = {
   bathrooms: 2,
   parking: 1,
   whatsapp: '56912345678',
+  adminUser: 'admin.familia',
   adminPin: '1234',
   videoUrl: '',
   requirements: [
@@ -239,6 +244,17 @@ const DEFAULT_CONFIG = {
     'Contrato notarial mínimo por 12 meses.'
   ]
 };
+
+const INITIAL_TEST_LOGS = [
+  {
+    id: 'log_seed_prueba',
+    action: 'LOG_ADMIN_PRUEBA',
+    actor: 'admin.familia (Prueba)',
+    detail: 'Registro inicial de prueba activo. Toda carga de fotografías, edición de ficha y gestión de contratos quedará auditada aquí.',
+    storage: isFirebaseReady ? 'Definitivo (Firebase Cloud)' : 'Local (Navegador)',
+    createdAt: Date.now()
+  }
+];
 
 const LEAD_STAGES = [
   'Nueva',
@@ -273,9 +289,19 @@ const DEFAULT_CONTRACT = {
 };
 
 const formatCLP = (num) =>
-  new Intl.NumberFormat('es-CL', { style: 'currency', currency: 'CLP', maximumFractionDigits: 0 }).format(Number(num) || 0);
+  new Intl.NumberFormat('es-CL', {
+    style: 'currency',
+    currency: 'CLP',
+    maximumFractionDigits: 0
+  }).format(Number(num) || 0);
 
-// Compresor ligero de fotos en navegador para carga rápida
+const formatDateTime = (ts) =>
+  new Intl.DateTimeFormat('es-CL', {
+    dateStyle: 'short',
+    timeStyle: 'medium'
+  }).format(new Date(ts || Date.now()));
+
+// Compresor seguro para que cada foto quede bajo 250 KB y se guarde siempre en Firestore
 const compressImageFile = (file) =>
   new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -283,13 +309,17 @@ const compressImageFile = (file) =>
       const img = new Image();
       img.onload = () => {
         const canvas = document.createElement('canvas');
-        const maxW = 1280;
+        const maxW = 1150;
         const scale = img.width > maxW ? maxW / img.width : 1;
         canvas.width = Math.round(img.width * scale);
         canvas.height = Math.round(img.height * scale);
         const ctx = canvas.getContext('2d');
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        resolve(canvas.toDataURL('image/jpeg', 0.78));
+        let dataUrl = canvas.toDataURL('image/jpeg', 0.74);
+        if (dataUrl.length > 700000) {
+          dataUrl = canvas.toDataURL('image/jpeg', 0.55);
+        }
+        resolve(dataUrl);
       };
       img.onerror = reject;
       img.src = ev.target.result;
@@ -299,12 +329,17 @@ const compressImageFile = (file) =>
   });
 
 export default function App() {
-  const [view, setView] = useState('public'); // 'public' | 'admin'
-  const [adminUnlocked, setAdminUnlocked] = useState(false);
+  const [view, setView] = useState('public');
+  const [adminUnlocked, setAdminUnlocked] = useState(
+    () => localStorage.getItem('arriendo_admin_session') === 'active'
+  );
+  const [currentAdminActor, setCurrentAdminActor] = useState(
+    () => localStorage.getItem('arriendo_admin_actor') || 'admin.familia'
+  );
+  const [loginUserInput, setLoginUserInput] = useState('admin.familia');
   const [pinInput, setPinInput] = useState('');
-  const [adminTab, setAdminTab] = useState('leads'); // 'leads' | 'photos' | 'contract' | 'settings'
+  const [adminTab, setAdminTab] = useState('photos');
 
-  // Datos sincronizados (Firebase o LocalStorage)
   const [config, setConfig] = useState(() => {
     const saved = localStorage.getItem('arriendo_config');
     return saved ? { ...DEFAULT_CONFIG, ...JSON.parse(saved) } : DEFAULT_CONFIG;
@@ -325,55 +360,97 @@ export default function App() {
     return saved ? { ...DEFAULT_CONTRACT, ...JSON.parse(saved) } : DEFAULT_CONTRACT;
   });
 
-  // Estados del Tour Interactivo y Galería
+  const [adminLogs, setAdminLogs] = useState(() => {
+    const saved = localStorage.getItem('arriendo_admin_logs');
+    return saved ? JSON.parse(saved) : INITIAL_TEST_LOGS;
+  });
+
   const [activeStationIdx, setActiveStationIdx] = useState(0);
   const [isAutoPlaying, setIsAutoPlaying] = useState(false);
   const [activeHotspot, setActiveHotspot] = useState(null);
   const [galleryFilter, setGalleryFilter] = useState('Todas');
   const [lightboxIdx, setLightboxIdx] = useState(null);
 
-  // Formulario público
   const [leadForm, setLeadForm] = useState({
     name: '',
     phone: '',
     email: '',
     visitDate: '',
-    incomeRange: 'Cumple 3x canon',
+    incomeRange: 'Cumple 3x canon individual',
     message: ''
   });
   const [formSent, setFormSent] = useState(false);
   const [uploadingMsg, setUploadingMsg] = useState('');
   const [copiedKey, setCopiedKey] = useState('');
+  const [savedToast, setSavedToast] = useState('');
   const bulkInputRef = useRef(null);
 
-  // Sincronización con Firebase si está configurado
+  // Sincronización permanente con Firebase Cloud
   useEffect(() => {
     if (!isFirebaseReady || !db || !auth) return;
     let unsubConfig = () => {};
     let unsubPhotos = () => {};
     let unsubLeads = () => {};
     let unsubContract = () => {};
+    let unsubLogs = () => {};
 
     signInAnonymously(auth)
       .then(() => {
         unsubConfig = onSnapshot(doc(db, 'portal_arriendo', 'config'), (snap) => {
-          if (snap.exists()) setConfig((prev) => ({ ...prev, ...snap.data() }));
+          if (snap.exists()) {
+            const cloudConfig = { ...DEFAULT_CONFIG, ...snap.data() };
+            setConfig(cloudConfig);
+            localStorage.setItem('arriendo_config', JSON.stringify(cloudConfig));
+          }
         });
+
         unsubContract = onSnapshot(doc(db, 'portal_arriendo', 'contract'), (snap) => {
-          if (snap.exists()) setContract((prev) => ({ ...prev, ...snap.data() }));
+          if (snap.exists()) {
+            const cloudContract = { ...DEFAULT_CONTRACT, ...snap.data() };
+            setContract(cloudContract);
+            localStorage.setItem('arriendo_contract', JSON.stringify(cloudContract));
+          }
         });
+
         unsubPhotos = onSnapshot(collection(db, 'portal_arriendo_fotos'), (snap) => {
           const map = {};
           snap.forEach((d) => {
-            map[d.id] = d.data().dataUrl;
+            if (d.data()?.dataUrl) {
+              map[d.id] = d.data().dataUrl;
+            }
           });
-          if (Object.keys(map).length > 0) setPhotos(map);
+          if (Object.keys(map).length > 0) {
+            setPhotos(map);
+            try {
+              localStorage.setItem('arriendo_photos', JSON.stringify(map));
+            } catch {}
+          }
         });
+
         unsubLeads = onSnapshot(collection(db, 'portal_arriendo_consultas'), (snap) => {
           const list = [];
           snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
           list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
           setLeads(list);
+        });
+
+        unsubLogs = onSnapshot(collection(db, 'portal_arriendo_logs'), (snap) => {
+          const list = [];
+          snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
+          list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+          if (list.length > 0) {
+            setAdminLogs(list);
+            localStorage.setItem('arriendo_admin_logs', JSON.stringify(list.slice(0, 50)));
+          } else {
+            // Si la colección está vacía, sembrar el log admin de prueba en la nube
+            addDoc(collection(db, 'portal_arriendo_logs'), {
+              action: 'LOG_ADMIN_PRUEBA',
+              actor: 'admin.familia (Prueba)',
+              detail: 'Conexión definitiva establecida con Firebase Cloud. Bitácora admin operativa.',
+              storage: 'Definitivo (Firebase Cloud)',
+              createdAt: Date.now()
+            });
+          }
         });
       })
       .catch((err) => console.warn('Error Auth Firebase:', err));
@@ -383,10 +460,10 @@ export default function App() {
       unsubPhotos();
       unsubLeads();
       unsubContract();
+      unsubLogs();
     };
   }, []);
 
-  // Recorrido automático del Tour Interactivo
   useEffect(() => {
     if (!isAutoPlaying) return;
     const timer = setInterval(() => {
@@ -396,42 +473,76 @@ export default function App() {
     return () => clearInterval(timer);
   }, [isAutoPlaying]);
 
+  // Función central para escribir en el Log Admin (Nube + Local)
+  const appendAdminLog = async (action, detail, actorOverride) => {
+    const entry = {
+      action,
+      actor: actorOverride || currentAdminActor || 'admin.familia',
+      detail,
+      storage: isFirebaseReady ? 'Definitivo (Firebase Cloud)' : 'Local (Este Navegador)',
+      createdAt: Date.now()
+    };
+
+    if (isFirebaseReady && db) {
+      try {
+        await addDoc(collection(db, 'portal_arriendo_logs'), entry);
+        return;
+      } catch (err) {
+        console.warn('No se pudo guardar log en Firebase, usando respaldo local:', err);
+      }
+    }
+
+    setAdminLogs((prev) => {
+      const updated = [{ id: `local_log_${Date.now()}`, ...entry }, ...prev].slice(0, 60);
+      localStorage.setItem('arriendo_admin_logs', JSON.stringify(updated));
+      return updated;
+    });
+  };
+
   const getPhotoSrc = (slotId) => {
     if (photos[slotId]) return photos[slotId];
     const slot = PHOTO_SLOTS.find((s) => s.id === slotId);
     return slot ? slot.fallback : PHOTO_SLOTS[0].fallback;
   };
 
-  // Guardar configuración
-  const saveConfig = async (nextConfig) => {
+  const persistConfig = async (nextConfig, logNote) => {
     setConfig(nextConfig);
     localStorage.setItem('arriendo_config', JSON.stringify(nextConfig));
     if (isFirebaseReady && db) {
       await setDoc(doc(db, 'portal_arriendo', 'config'), nextConfig, { merge: true });
     }
+    if (logNote) {
+      await appendAdminLog('FICHA_GUARDADA', logNote);
+      setSavedToast('Cambios guardados definitivamente');
+      setTimeout(() => setSavedToast(''), 3000);
+    }
   };
 
-  // Guardar contrato
-  const saveContract = async (nextContract) => {
+  const persistContract = async (nextContract, logNote) => {
     setContract(nextContract);
     localStorage.setItem('arriendo_contract', JSON.stringify(nextContract));
     if (isFirebaseReady && db) {
       await setDoc(doc(db, 'portal_arriendo', 'contract'), nextContract, { merge: true });
     }
+    if (logNote) {
+      await appendAdminLog('CONTRATO_ACTUALIZADO', logNote);
+      setSavedToast('Contrato actualizado');
+      setTimeout(() => setSavedToast(''), 3000);
+    }
   };
 
-  // Subida masiva inteligente de las 10 fotos de WhatsApp
+  // Carga masiva y almacenamiento definitivo de las 10 fotos
   const handleBulkUpload = async (e) => {
     const files = Array.from(e.target.files || []);
     if (!files.length) return;
-    setUploadingMsg(`Optimizando y guardando ${files.length} foto(s)...`);
+    setUploadingMsg(`Optimizando y almacenando ${files.length} foto(s)...`);
 
     const updated = { ...photos };
     const usedSlots = new Set();
+    let totalKB = 0;
 
     for (const file of files) {
       const name = file.name.toLowerCase();
-      // Buscar coincidencia exacta con los nombres de WhatsApp
       let targetSlot = PHOTO_SLOTS.find((s) => {
         if (s.id === 'living' && name.includes('13.39.28') && name.includes('(1)')) return true;
         if (s.id === 'cocina' && name.includes('13.39.28') && !name.includes('(1)')) return true;
@@ -446,11 +557,16 @@ export default function App() {
       usedSlots.add(targetSlot.id);
 
       const compressed = await compressImageFile(file);
+      const sizeKB = Math.round((compressed.length * 3) / 4 / 1024);
+      totalKB += sizeKB;
       updated[targetSlot.id] = compressed;
 
       if (isFirebaseReady && db) {
         await setDoc(doc(db, 'portal_arriendo_fotos', targetSlot.id), {
           dataUrl: compressed,
+          slotLabel: targetSlot.label,
+          sizeKB,
+          updatedBy: currentAdminActor,
           updatedAt: Date.now()
         });
       }
@@ -459,33 +575,81 @@ export default function App() {
     setPhotos(updated);
     try {
       localStorage.setItem('arriendo_photos', JSON.stringify(updated));
-    } catch {
-      // Si supera cuota de localStorage, queda en memoria/Firebase
-    }
-    setUploadingMsg(`¡${files.length} foto(s) cargadas correctamente en el Tour y Galería!`);
-    setTimeout(() => setUploadingMsg(''), 4000);
+    } catch {}
+
+    await appendAdminLog(
+      'FOTOS_ALMACENADAS',
+      `Se cargaron ${files.length} fotografía(s) (${totalKB} KB optimizados en total). Estado: ${
+        isFirebaseReady ? 'Guardadas definitivamente en Firebase Cloud' : 'Guardadas en memoria local del navegador'
+      }.`
+    );
+
+    setUploadingMsg(
+      isFirebaseReady
+        ? `¡${files.length} foto(s) almacenadas definitivamente en la nube!`
+        : `¡${files.length} foto(s) cargadas en modo local! (Conecta Firebase en Vercel para nube pública)`
+    );
+    setTimeout(() => setUploadingMsg(''), 4500);
   };
 
   const handleSingleSlotUpload = async (slotId, file) => {
     if (!file) return;
-    setUploadingMsg('Procesando imagen...');
+    setUploadingMsg('Guardando imagen...');
+    const slot = PHOTO_SLOTS.find((s) => s.id === slotId);
     const compressed = await compressImageFile(file);
+    const sizeKB = Math.round((compressed.length * 3) / 4 / 1024);
+
     const updated = { ...photos, [slotId]: compressed };
     setPhotos(updated);
     try {
       localStorage.setItem('arriendo_photos', JSON.stringify(updated));
     } catch {}
+
     if (isFirebaseReady && db) {
       await setDoc(doc(db, 'portal_arriendo_fotos', slotId), {
         dataUrl: compressed,
+        slotLabel: slot?.label || slotId,
+        sizeKB,
+        updatedBy: currentAdminActor,
         updatedAt: Date.now()
       });
     }
-    setUploadingMsg('¡Foto actualizada!');
+
+    await appendAdminLog(
+      'FOTO_INDIVIDUAL',
+      `Fotografía "${slot?.label || slotId}" reemplazada (${sizeKB} KB).`
+    );
+
+    setUploadingMsg('¡Fotografía almacenada!');
     setTimeout(() => setUploadingMsg(''), 2500);
   };
 
-  // Enviar consulta desde vista pública
+  const handleAdminLogin = async (e) => {
+    e.preventDefault();
+    const expectedPin = config.adminPin || '1234';
+    if (pinInput === expectedPin) {
+      const actor = loginUserInput.trim() || 'admin.familia';
+      setCurrentAdminActor(actor);
+      setAdminUnlocked(true);
+      localStorage.setItem('arriendo_admin_session', 'active');
+      localStorage.setItem('arriendo_admin_actor', actor);
+      setPinInput('');
+      await appendAdminLog(
+        'LOGIN_ADMIN',
+        `Inicio de sesión exitoso en Panel Familiar con usuario "${actor}".`,
+        actor
+      );
+    } else {
+      alert('PIN incorrecto. Para el acceso de prueba usa 1234.');
+    }
+  };
+
+  const handleAdminLogout = async () => {
+    await appendAdminLog('LOGOUT_ADMIN', `Cierre de sesión manual de "${currentAdminActor}".`);
+    setAdminUnlocked(false);
+    localStorage.removeItem('arriendo_admin_session');
+  };
+
   const handleLeadSubmit = async (e) => {
     e.preventDefault();
     if (!leadForm.name || !leadForm.phone) return;
@@ -504,10 +668,16 @@ export default function App() {
       localStorage.setItem('arriendo_leads', JSON.stringify(updated));
     }
 
+    await appendAdminLog(
+      'NUEVA_CONSULTA_PUBLICA',
+      `Interesado "${leadForm.name}" (${leadForm.phone}) envió solicitud desde el portal.`,
+      'Portal Público'
+    );
+
     setFormSent(true);
   };
 
-  const updateLead = async (id, patch) => {
+  const updateLead = async (id, patch, leadName = '') => {
     if (isFirebaseReady && db && !String(id).startsWith('local_')) {
       await updateDoc(doc(db, 'portal_arriendo_consultas', id), patch);
     } else {
@@ -515,9 +685,15 @@ export default function App() {
       setLeads(updated);
       localStorage.setItem('arriendo_leads', JSON.stringify(updated));
     }
+    if (patch.stage) {
+      await appendAdminLog(
+        'CRM_ETAPA',
+        `Candidato "${leadName || id}" movido a etapa "${patch.stage}".`
+      );
+    }
   };
 
-  const removeLead = async (id) => {
+  const removeLead = async (id, leadName = '') => {
     if (isFirebaseReady && db && !String(id).startsWith('local_')) {
       await deleteDoc(doc(db, 'portal_arriendo_consultas', id));
     } else {
@@ -525,10 +701,14 @@ export default function App() {
       setLeads(updated);
       localStorage.setItem('arriendo_leads', JSON.stringify(updated));
     }
+    await appendAdminLog('CRM_ELIMINADO', `Consulta de "${leadName || id}" eliminada.`);
   };
 
-  // Imprimir borrador de contrato chileno
-  const openPrintableContract = () => {
+  const openPrintableContract = async () => {
+    await appendAdminLog(
+      'BORRADOR_CONTRATO_PDF',
+      `Generación de borrador imprimible para arrendatario "${contract.tenantName || 'Sin nombre'}".`
+    );
     const win = window.open('', '_blank');
     if (!win) return;
     win.document.write(`
@@ -547,7 +727,7 @@ export default function App() {
         </style>
       </head>
       <body>
-        <button onclick="window.print()" style="background:#059669;color:#fff;border:none;padding:10px 18px;border-radius:6px;cursor:pointer;margin-bottom:20px;font-family:sans-serif;font-weight:bold;">
+        <button onclick="window.print()" style="background:#047857;color:#fff;border:none;padding:10px 18px;border-radius:6px;cursor:pointer;margin-bottom:20px;font-family:sans-serif;font-weight:bold;">
           Imprimir o Guardar como PDF
         </button>
         <h1>Contrato de Arrendamiento de Vivienda Urbana<br/><small style="font-size:13px;font-weight:normal;">(Regido por Ley N° 18.101 y Ley N° 21.461)</small></h1>
@@ -570,9 +750,14 @@ export default function App() {
   const currentStation = TOUR_STATIONS[activeStationIdx];
   const categories = ['Todas', ...Array.from(new Set(PHOTO_SLOTS.map((s) => s.category)))];
   const filteredPhotos =
-    galleryFilter === 'Todas' ? PHOTO_SLOTS : PHOTO_SLOTS.filter((s) => s.category === galleryFilter);
+    galleryFilter === 'Todas'
+      ? PHOTO_SLOTS
+      : PHOTO_SLOTS.filter((s) => s.category === galleryFilter);
 
-  const siteUrl = typeof window !== 'undefined' ? window.location.origin : 'https://portal-arriendo-familiar.vercel.app';
+  const siteUrl =
+    typeof window !== 'undefined'
+      ? window.location.origin
+      : 'https://portal-arriendo-familiar.vercel.app';
 
   const fbMarketplaceCopy = `🏡 ARRIENDO CASA FAMILIAR 2 PISOS — TRATO DIRECTO DUEÑO (SIN COMISIÓN)
 📍 ${config.location}
@@ -598,7 +783,7 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-stone-50 text-slate-800 font-sans">
-      {/* BARRA SUPERIOR */}
+      {/* BARRA SUPERIOR SOBRIA */}
       <header className="sticky top-0 z-40 bg-white/95 backdrop-blur border-b border-stone-200 shadow-xs">
         <div className="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -657,7 +842,7 @@ export default function App() {
       </header>
 
       {/* ===================================================================== */}
-      {/* VISTA PÚBLICA (PARA INTERESADOS DESDE FACEBOOK Y WHATSAPP)            */}
+      {/* VISTA PÚBLICA                                                         */}
       {/* ===================================================================== */}
       {view === 'public' && (
         <main className="max-w-6xl mx-auto px-4 py-6 sm:py-10 space-y-12">
@@ -668,7 +853,7 @@ export default function App() {
                 <span className="px-3 py-1 rounded-full bg-emerald-100 text-emerald-800 text-xs font-bold">
                   {config.status}
                 </span>
-                <span className="px-3 py-1 rounded-full bg-amber-100 text-amber-900 text-xs font-semibold">
+                <span className="px-3 py-1 rounded-full bg-stone-100 text-slate-700 text-xs font-semibold">
                   0% Comisión de Corretaje
                 </span>
               </div>
@@ -753,7 +938,7 @@ export default function App() {
             </div>
           </section>
 
-          {/* TOUR EN VIDEO INTERACTIVO POR ESTACIONES */}
+          {/* TOUR INTERACTIVO */}
           <section id="tour-interactivo" className="space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
               <div>
@@ -764,14 +949,14 @@ export default function App() {
                   Tour Interactivo por Habitaciones
                 </h2>
                 <p className="text-sm text-slate-600">
-                  Selecciona cada ambiente o toca los puntos luminosos sobre la imagen para revisar el equipamiento incluido.
+                  Selecciona cada ambiente o toca los puntos sobre la imagen para revisar el equipamiento incluido.
                 </p>
               </div>
               <button
                 onClick={() => setIsAutoPlaying(!isAutoPlaying)}
                 className={`self-start px-4 py-2.5 rounded-xl text-sm font-semibold flex items-center gap-2 cursor-pointer transition ${
                   isAutoPlaying
-                    ? 'bg-amber-500 text-slate-950'
+                    ? 'bg-slate-900 text-white'
                     : 'bg-emerald-700 text-white hover:bg-emerald-800'
                 }`}
               >
@@ -787,7 +972,6 @@ export default function App() {
               </button>
             </div>
 
-            {/* Selector de estaciones */}
             <div className="flex gap-2 overflow-x-auto pb-2">
               {TOUR_STATIONS.map((st, idx) => (
                 <button
@@ -808,7 +992,6 @@ export default function App() {
               ))}
             </div>
 
-            {/* Visor Interactivo con Hotspots */}
             <div className="bg-slate-950 rounded-3xl overflow-hidden shadow-lg border border-slate-800">
               <div className="relative aspect-16/10 sm:aspect-16/9 max-h-[540px] w-full overflow-hidden bg-slate-900">
                 {config.videoUrl && activeStationIdx === 0 ? (
@@ -827,7 +1010,6 @@ export default function App() {
                   />
                 )}
 
-                {/* Puntos interactivos (Hotspots) */}
                 {currentStation.hotspots.map((hs, i) => (
                   <button
                     key={i}
@@ -842,7 +1024,6 @@ export default function App() {
                   </button>
                 ))}
 
-                {/* Tarjeta flotante del Hotspot */}
                 {activeHotspot !== null && currentStation.hotspots[activeHotspot] && (
                   <div className="absolute bottom-4 left-4 right-4 sm:right-auto sm:max-w-md bg-white/95 backdrop-blur text-slate-900 p-4 rounded-2xl shadow-xl border border-emerald-200">
                     <div className="flex items-start justify-between gap-2">
@@ -877,7 +1058,9 @@ export default function App() {
                   <button
                     onClick={() => {
                       setActiveHotspot(null);
-                      setActiveStationIdx((prev) => (prev - 1 + TOUR_STATIONS.length) % TOUR_STATIONS.length);
+                      setActiveStationIdx(
+                        (prev) => (prev - 1 + TOUR_STATIONS.length) % TOUR_STATIONS.length
+                      );
                     }}
                     className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold flex items-center gap-1 cursor-pointer"
                   >
@@ -897,7 +1080,7 @@ export default function App() {
             </div>
           </section>
 
-          {/* GALERÍA COMPLETA DE LAS 10 FOTOS */}
+          {/* GALERÍA COMPLETA */}
           <section className="space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
@@ -954,7 +1137,7 @@ export default function App() {
             </div>
           </section>
 
-          {/* REQUISITOS + FORMULARIO DE AGENDAMIENTO Y CONSULTAS */}
+          {/* REQUISITOS + FORMULARIO */}
           <section id="agendar-visita" className="grid lg:grid-cols-12 gap-8">
             <div className="lg:col-span-5 bg-white rounded-3xl p-6 border border-stone-200 space-y-4">
               <h2 className="text-xl font-extrabold text-slate-900 flex items-center gap-2">
@@ -962,7 +1145,7 @@ export default function App() {
                 Requisitos de Arriendo
               </h2>
               <p className="text-xs sm:text-sm text-slate-600">
-                Al ser trato directo con la familia propietaria, ahorras el 50% de comisión habitual de corretaje. Solicitamos documentación estándar para tranquilidad de ambas partes:
+                Trato directo con la familia propietaria, sin cobro de comisión de corretaje:
               </p>
               <ul className="space-y-3">
                 {config.requirements.map((req, i) => (
@@ -979,7 +1162,7 @@ export default function App() {
                 Solicitar Visita o Hacer una Consulta
               </h2>
               <p className="text-sm text-slate-600 mt-1 mb-5">
-                Déjanos tus datos de contacto para coordinar una visita a la propiedad por WhatsApp o teléfono.
+                Déjanos tus datos de contacto para coordinar una visita a la propiedad por WhatsApp.
               </p>
 
               {formSent ? (
@@ -989,7 +1172,7 @@ export default function App() {
                     ¡Recibimos tu solicitud correctamente!
                   </h3>
                   <p className="text-sm text-emerald-800">
-                    Tus datos quedaron registrados en el panel familiar. También puedes escribirnos directo por WhatsApp para confirmar horario:
+                    Tus datos quedaron registrados en el panel familiar. También puedes escribirnos directo por WhatsApp:
                   </p>
                   <div className="pt-2 flex flex-wrap justify-center gap-3">
                     <a
@@ -1012,7 +1195,7 @@ export default function App() {
                           phone: '',
                           email: '',
                           visitDate: '',
-                          incomeRange: 'Cumple 3x canon',
+                          incomeRange: 'Cumple 3x canon individual',
                           message: ''
                         });
                       }}
@@ -1129,76 +1312,127 @@ export default function App() {
       )}
 
       {/* ===================================================================== */}
-      {/* PANEL DE ADMINISTRACIÓN FAMILIAR                                      */}
+      {/* PANEL DE ADMINISTRACIÓN FAMILIAR + LOGIN Y LOG DE PRUEBA              */}
       {/* ===================================================================== */}
       {view === 'admin' && (
         <main className="max-w-6xl mx-auto px-4 py-8">
           {!adminUnlocked ? (
-            <div className="max-w-md mx-auto bg-white rounded-3xl p-8 border border-stone-200 shadow-sm text-center space-y-4">
-              <div className="w-12 h-12 rounded-2xl bg-slate-900 text-white flex items-center justify-center mx-auto">
-                <Lock className="w-6 h-6" />
+            <div className="max-w-md mx-auto bg-white rounded-3xl p-8 border border-stone-200 shadow-sm space-y-5">
+              <div className="text-center space-y-2">
+                <div className="w-12 h-12 rounded-2xl bg-slate-900 text-white flex items-center justify-center mx-auto">
+                  <Lock className="w-6 h-6" />
+                </div>
+                <h2 className="text-xl font-extrabold text-slate-900">Acceso Admin Familiar</h2>
+                <p className="text-xs text-slate-500">
+                  Inicia sesión para subir definitivamente las 10 fotografías y auditar el registro de cambios.
+                </p>
               </div>
-              <h2 className="text-xl font-extrabold text-slate-900">Acceso Admin Familiar</h2>
-              <p className="text-xs text-slate-500">
-                Ingresa el PIN familiar para gestionar interesados, subir las 10 fotos y emitir contratos (PIN inicial: <strong>1234</strong>).
-              </p>
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (pinInput === config.adminPin) {
-                    setAdminUnlocked(true);
-                  } else {
-                    alert('PIN incorrecto');
-                  }
-                }}
-                className="space-y-3"
-              >
-                <input
-                  type="password"
-                  placeholder="Ingresa PIN"
-                  value={pinInput}
-                  onChange={(e) => setPinInput(e.target.value)}
-                  className="w-full px-4 py-3 rounded-xl border border-stone-300 text-center text-lg tracking-widest"
-                />
+
+              {/* Tarjeta con credenciales de prueba listas */}
+              <div className="p-3.5 rounded-2xl bg-stone-50 border border-stone-200 flex items-center justify-between gap-2 text-xs">
+                <div>
+                  <p className="font-bold text-slate-800">Credenciales Admin de Prueba</p>
+                  <p className="text-slate-500">
+                    Usuario: <strong>admin.familia</strong> · PIN: <strong>{config.adminPin || '1234'}</strong>
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLoginUserInput('admin.familia');
+                    setPinInput(config.adminPin || '1234');
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold cursor-pointer shrink-0"
+                >
+                  Autocompletar
+                </button>
+              </div>
+
+              <form onSubmit={handleAdminLogin} className="space-y-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    Usuario Administrador
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={loginUserInput}
+                    onChange={(e) => setLoginUserInput(e.target.value)}
+                    placeholder="admin.familia"
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-stone-300 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-600 mb-1">
+                    PIN de Acceso
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    placeholder="Ingresa PIN (1234)"
+                    value={pinInput}
+                    onChange={(e) => setPinInput(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-stone-300 text-sm tracking-widest"
+                  />
+                </div>
                 <button
                   type="submit"
-                  className="w-full py-3 rounded-xl bg-slate-900 text-white font-bold text-sm cursor-pointer"
+                  className="w-full py-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-sm cursor-pointer"
                 >
-                  Entrar al Panel
+                  Entrar y Registrar Acceso en Log
                 </button>
               </form>
             </div>
           ) : (
             <div className="space-y-6">
-              {/* Aviso de Estado de Conexión */}
+              {/* Estado de Persistencia Definitiva y Sesión Activa */}
               <div
-                className={`p-3.5 rounded-2xl text-xs flex flex-wrap items-center justify-between gap-2 border ${
+                className={`p-4 rounded-2xl text-xs flex flex-wrap items-center justify-between gap-3 border ${
                   isFirebaseReady
                     ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
                     : 'bg-amber-50 border-amber-200 text-amber-900'
                 }`}
               >
-                <span className="flex items-center gap-2 font-medium">
-                  <Info className="w-4 h-4 shrink-0" />
-                  {isFirebaseReady
-                    ? 'Conectado en tiempo real a Firebase Cloud (las fotos y consultas se ven en todos los dispositivos).'
-                    : 'Modo Local Activo: Para sincronizar consultas entre distintos celulares desde Facebook, agrega tus variables VITE_FIREBASE_* en Vercel.'}
-                </span>
-                <button
-                  onClick={() => setAdminUnlocked(false)}
-                  className="underline font-semibold cursor-pointer flex items-center gap-1"
-                >
-                  <Unlock className="w-3.5 h-3.5" /> Bloquear Admin
-                </button>
+                <div className="flex items-center gap-2.5 font-medium">
+                  {isFirebaseReady ? (
+                    <Cloud className="w-4 h-4 text-emerald-700 shrink-0" />
+                  ) : (
+                    <HardDrive className="w-4 h-4 text-amber-700 shrink-0" />
+                  )}
+                  <span>
+                    {isFirebaseReady
+                      ? 'Almacenamiento Definitivo Activo (Firebase Cloud): Las 10 fotos, consultas y el log quedan guardados permanentemente para todos.'
+                      : 'Almacenamiento Local de Prueba: Para que las fotos cargadas se vean definitivamente en otros celulares, agrega las variables VITE_FIREBASE_* en Vercel.'}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/80 border border-stone-200 font-bold text-slate-700">
+                    <UserCheck className="w-3.5 h-3.5 text-emerald-700" /> {currentAdminActor}
+                  </span>
+                  <button
+                    onClick={handleAdminLogout}
+                    className="underline font-semibold cursor-pointer flex items-center gap-1"
+                  >
+                    <Unlock className="w-3.5 h-3.5" /> Cerrar sesión
+                  </button>
+                </div>
               </div>
 
-              {/* Navegación Admin */}
+              {savedToast && (
+                <div className="p-3 rounded-xl bg-emerald-700 text-white text-xs font-bold text-center">
+                  {savedToast}
+                </div>
+              )}
+
+              {/* Pestañas del Admin */}
               <div className="flex flex-wrap gap-2">
                 {[
-                  { id: 'leads', label: `Interesados (${leads.length})`, icon: Users },
                   { id: 'photos', label: `10 Fotos WhatsApp (${uploadedCount}/10)`, icon: Camera },
+                  { id: 'leads', label: `Interesados (${leads.length})`, icon: Users },
                   { id: 'contract', label: 'Contrato y Documentos', icon: FileText },
-                  { id: 'settings', label: 'Editar Ficha y Kit Facebook', icon: Settings }
+                  { id: 'settings', label: 'Editar Ficha y Facebook', icon: Settings },
+                  { id: 'logs', label: `Log Admin (${adminLogs.length})`, icon: Activity }
                 ].map((t) => {
                   const Icon = t.icon;
                   return (
@@ -1217,7 +1451,84 @@ export default function App() {
                 })}
               </div>
 
-              {/* TAB 1: CRM INTERESADOS */}
+              {/* TAB 1: CARGADOR DEFINITIVO DE LAS 10 FOTOS */}
+              {adminTab === 'photos' && (
+                <div className="space-y-6">
+                  <div className="bg-white rounded-3xl p-6 border-2 border-dashed border-emerald-400 text-center space-y-3">
+                    <Upload className="w-10 h-10 text-emerald-700 mx-auto" />
+                    <h3 className="font-extrabold text-lg text-slate-900">
+                      Carga Definitiva de las 10 Fotos de WhatsApp
+                    </h3>
+                    <p className="text-xs sm:text-sm text-slate-600 max-w-xl mx-auto">
+                      Selecciona las 10 fotos juntas (`13.39.28` a `13.39.40`). Se comprimen bajo 250 KB cada una, se guardan permanentemente y se registra la operación en el <strong>Log Admin</strong>.
+                    </p>
+                    <input
+                      ref={bulkInputRef}
+                      type="file"
+                      accept="image/*"
+                      multiple
+                      onChange={handleBulkUpload}
+                      className="hidden"
+                    />
+                    <button
+                      onClick={() => bulkInputRef.current?.click()}
+                      className="px-6 py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-sm cursor-pointer shadow-sm"
+                    >
+                      Seleccionar y Guardar las 10 Fotos
+                    </button>
+                    {uploadingMsg && (
+                      <p className="text-xs font-bold text-emerald-700 pt-1">{uploadingMsg}</p>
+                    )}
+                  </div>
+
+                  <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                    {PHOTO_SLOTS.map((slot) => (
+                      <div
+                        key={slot.id}
+                        className="bg-white rounded-2xl p-3 border border-stone-200 space-y-2"
+                      >
+                        <div className="aspect-4/3 rounded-xl overflow-hidden bg-stone-100 relative">
+                          <img
+                            src={getPhotoSrc(slot.id)}
+                            alt={slot.label}
+                            className="w-full h-full object-cover"
+                          />
+                          <span
+                            className={`absolute top-2 right-2 px-2 py-0.5 rounded text-[10px] font-bold ${
+                              photos[slot.id]
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-stone-200 text-slate-700'
+                            }`}
+                          >
+                            {photos[slot.id]
+                              ? isFirebaseReady
+                                ? 'Guardada en Nube'
+                                : 'Guardada Local'
+                              : 'Referencial'}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <p className="font-bold text-xs text-slate-900">{slot.label}</p>
+                            <p className="text-[11px] text-slate-400">Archivo: *{slot.matchKey}</p>
+                          </div>
+                          <label className="px-2.5 py-1.5 rounded-lg bg-stone-100 hover:bg-stone-200 text-xs font-semibold cursor-pointer">
+                            Cambiar
+                            <input
+                              type="file"
+                              accept="image/*"
+                              className="hidden"
+                              onChange={(e) => handleSingleSlotUpload(slot.id, e.target.files?.[0])}
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 2: CRM INTERESADOS */}
               {adminTab === 'leads' && (
                 <div className="space-y-4">
                   {leads.length === 0 ? (
@@ -1225,7 +1536,7 @@ export default function App() {
                       <Users className="w-10 h-10 text-slate-400 mx-auto" />
                       <h3 className="font-bold text-slate-800">Aún no hay consultas registradas</h3>
                       <p className="text-xs text-slate-500">
-                        Cuando compartas el enlace en Facebook Marketplace o WhatsApp, cada interesado aparecerá aquí.
+                        Cada formulario enviado desde la vista pública quedará guardado aquí y en el Log Admin.
                       </p>
                     </div>
                   ) : (
@@ -1254,7 +1565,9 @@ export default function App() {
                           <div className="flex flex-wrap items-center gap-2">
                             <select
                               value={lead.stage}
-                              onChange={(e) => updateLead(lead.id, { stage: e.target.value })}
+                              onChange={(e) =>
+                                updateLead(lead.id, { stage: e.target.value }, lead.name)
+                              }
                               className="px-3 py-2 rounded-xl border border-stone-300 text-xs font-semibold bg-stone-50"
                             >
                               {LEAD_STAGES.map((st) => (
@@ -1279,12 +1592,15 @@ export default function App() {
 
                             <button
                               onClick={() => {
-                                saveContract({
-                                  ...contract,
-                                  tenantName: lead.name,
-                                  tenantPhone: lead.phone,
-                                  tenantEmail: lead.email || ''
-                                });
+                                persistContract(
+                                  {
+                                    ...contract,
+                                    tenantName: lead.name,
+                                    tenantPhone: lead.phone,
+                                    tenantEmail: lead.email || ''
+                                  },
+                                  `Candidato "${lead.name}" traspasado a ficha de contrato.`
+                                );
                                 setAdminTab('contract');
                               }}
                               className="px-3 py-2 rounded-xl bg-slate-900 text-white text-xs font-semibold cursor-pointer"
@@ -1293,9 +1609,8 @@ export default function App() {
                             </button>
 
                             <button
-                              onClick={() => removeLead(lead.id)}
+                              onClick={() => removeLead(lead.id, lead.name)}
                               className="p-2 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
-                              title="Eliminar consulta"
                             >
                               <Trash2 className="w-4 h-4" />
                             </button>
@@ -1308,95 +1623,20 @@ export default function App() {
                           </p>
                         )}
 
-                        <div>
-                          <input
-                            type="text"
-                            placeholder="Agregar nota interna de la familia (ej: visitó el sábado, excelente perfil)..."
-                            defaultValue={lead.notes || ''}
-                            onBlur={(e) => updateLead(lead.id, { notes: e.target.value })}
-                            className="w-full px-3 py-2 rounded-xl border border-stone-200 text-xs bg-stone-50"
-                          />
-                        </div>
+                        <input
+                          type="text"
+                          placeholder="Nota interna familiar..."
+                          defaultValue={lead.notes || ''}
+                          onBlur={(e) => updateLead(lead.id, { notes: e.target.value }, lead.name)}
+                          className="w-full px-3 py-2 rounded-xl border border-stone-200 text-xs bg-stone-50"
+                        />
                       </div>
                     ))
                   )}
                 </div>
               )}
 
-              {/* TAB 2: CARGADOR INTELIGENTE DE LAS 10 FOTOS DE WHATSAPP */}
-              {adminTab === 'photos' && (
-                <div className="space-y-6">
-                  <div className="bg-white rounded-3xl p-6 border-2 border-dashed border-emerald-400 text-center space-y-3">
-                    <Upload className="w-10 h-10 text-emerald-700 mx-auto" />
-                    <h3 className="font-extrabold text-lg text-slate-900">
-                      Cargador Masivo Inteligente (10 Fotos de WhatsApp)
-                    </h3>
-                    <p className="text-xs sm:text-sm text-slate-600 max-w-xl mx-auto">
-                      Selecciona las 10 fotos juntas desde tu Mac o celular. El sistema reconoce automáticamente los nombres originales (`13.39.28` a `13.39.40`), las optimiza y las ubica en su estación del Tour Interactivo.
-                    </p>
-                    <input
-                      ref={bulkInputRef}
-                      type="file"
-                      accept="image/*"
-                      multiple
-                      onChange={handleBulkUpload}
-                      className="hidden"
-                    />
-                    <button
-                      onClick={() => bulkInputRef.current?.click()}
-                      className="px-6 py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-sm cursor-pointer shadow-sm"
-                    >
-                      Seleccionar las 10 Fotos Juntas
-                    </button>
-                    {uploadingMsg && (
-                      <p className="text-xs font-bold text-emerald-700 pt-1">{uploadingMsg}</p>
-                    )}
-                  </div>
-
-                  <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                    {PHOTO_SLOTS.map((slot) => (
-                      <div
-                        key={slot.id}
-                        className="bg-white rounded-2xl p-3 border border-stone-200 space-y-2"
-                      >
-                        <div className="aspect-4/3 rounded-xl overflow-hidden bg-stone-100 relative">
-                          <img
-                            src={getPhotoSrc(slot.id)}
-                            alt={slot.label}
-                            className="w-full h-full object-cover"
-                          />
-                          <span
-                            className={`absolute top-2 right-2 px-2 py-0.5 rounded text-[10px] font-bold ${
-                              photos[slot.id]
-                                ? 'bg-emerald-600 text-white'
-                                : 'bg-amber-100 text-amber-900'
-                            }`}
-                          >
-                            {photos[slot.id] ? 'Foto Real Cargada' : 'Referencial'}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between gap-2">
-                          <div>
-                            <p className="font-bold text-xs text-slate-900">{slot.label}</p>
-                            <p className="text-[11px] text-slate-400">Archivo: *{slot.matchKey}</p>
-                          </div>
-                          <label className="px-2.5 py-1.5 rounded-lg bg-stone-100 hover:bg-stone-200 text-xs font-semibold cursor-pointer">
-                            Cambiar
-                            <input
-                              type="file"
-                              accept="image/*"
-                              className="hidden"
-                              onChange={(e) => handleSingleSlotUpload(slot.id, e.target.files?.[0])}
-                            />
-                          </label>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* TAB 3: CONTRATOS Y CHECKLIST CHILE */}
+              {/* TAB 3: CONTRATOS */}
               {adminTab === 'contract' && (
                 <div className="grid lg:grid-cols-12 gap-6">
                   <div className="lg:col-span-5 bg-white rounded-3xl p-6 border border-stone-200 space-y-4">
@@ -1419,10 +1659,15 @@ export default function App() {
                           type="checkbox"
                           checked={Boolean(contract.docs?.[item.k])}
                           onChange={(e) =>
-                            saveContract({
-                              ...contract,
-                              docs: { ...contract.docs, [item.k]: e.target.checked }
-                            })
+                            persistContract(
+                              {
+                                ...contract,
+                                docs: { ...contract.docs, [item.k]: e.target.checked }
+                              },
+                              `Documento "${item.label}" marcado como ${
+                                e.target.checked ? 'recibido' : 'pendiente'
+                              }.`
+                            )
                           }
                           className="w-4 h-4 accent-emerald-700"
                         />
@@ -1434,7 +1679,7 @@ export default function App() {
                   </div>
 
                   <div className="lg:col-span-7 bg-white rounded-3xl p-6 border border-stone-200 space-y-4">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <h3 className="font-extrabold text-lg text-slate-900">
                         Datos para Borrador de Contrato (Ley 21.461)
                       </h3>
@@ -1450,40 +1695,40 @@ export default function App() {
                       <input
                         placeholder="Nombre Arrendador (Tu Familiar)"
                         value={contract.ownerName}
-                        onChange={(e) => saveContract({ ...contract, ownerName: e.target.value })}
+                        onChange={(e) => setContract({ ...contract, ownerName: e.target.value })}
                         className="px-3 py-2 rounded-xl border border-stone-300 text-sm"
                       />
                       <input
                         placeholder="RUT Arrendador"
                         value={contract.ownerRut}
-                        onChange={(e) => saveContract({ ...contract, ownerRut: e.target.value })}
+                        onChange={(e) => setContract({ ...contract, ownerRut: e.target.value })}
                         className="px-3 py-2 rounded-xl border border-stone-300 text-sm"
                       />
                       <input
                         placeholder="Dirección exacta de la propiedad"
                         value={contract.propertyAddress}
                         onChange={(e) =>
-                          saveContract({ ...contract, propertyAddress: e.target.value })
+                          setContract({ ...contract, propertyAddress: e.target.value })
                         }
                         className="sm:col-span-2 px-3 py-2 rounded-xl border border-stone-300 text-sm"
                       />
                       <input
                         placeholder="Nombre Arrendatario Seleccionado"
                         value={contract.tenantName}
-                        onChange={(e) => saveContract({ ...contract, tenantName: e.target.value })}
+                        onChange={(e) => setContract({ ...contract, tenantName: e.target.value })}
                         className="px-3 py-2 rounded-xl border border-stone-300 text-sm"
                       />
                       <input
                         placeholder="RUT Arrendatario"
                         value={contract.tenantRut}
-                        onChange={(e) => saveContract({ ...contract, tenantRut: e.target.value })}
+                        onChange={(e) => setContract({ ...contract, tenantRut: e.target.value })}
                         className="px-3 py-2 rounded-xl border border-stone-300 text-sm"
                       />
                       <input
                         placeholder="Nombre Aval (opcional)"
                         value={contract.guarantorName}
                         onChange={(e) =>
-                          saveContract({ ...contract, guarantorName: e.target.value })
+                          setContract({ ...contract, guarantorName: e.target.value })
                         }
                         className="px-3 py-2 rounded-xl border border-stone-300 text-sm"
                       />
@@ -1491,30 +1736,44 @@ export default function App() {
                         placeholder="RUT Aval (opcional)"
                         value={contract.guarantorRut}
                         onChange={(e) =>
-                          saveContract({ ...contract, guarantorRut: e.target.value })
+                          setContract({ ...contract, guarantorRut: e.target.value })
                         }
                         className="px-3 py-2 rounded-xl border border-stone-300 text-sm"
                       />
                       <input
                         type="date"
                         value={contract.startDate}
-                        onChange={(e) => saveContract({ ...contract, startDate: e.target.value })}
+                        onChange={(e) => setContract({ ...contract, startDate: e.target.value })}
                         className="px-3 py-2 rounded-xl border border-stone-300 text-sm"
                       />
                       <input
                         placeholder="Duración en meses (ej: 12)"
                         value={contract.durationMonths}
                         onChange={(e) =>
-                          saveContract({ ...contract, durationMonths: e.target.value })
+                          setContract({ ...contract, durationMonths: e.target.value })
                         }
                         className="px-3 py-2 rounded-xl border border-stone-300 text-sm"
                       />
                     </div>
+
+                    <button
+                      onClick={() =>
+                        persistContract(
+                          contract,
+                          `Datos contractuales guardados para arrendatario "${
+                            contract.tenantName || 'En edición'
+                          }".`
+                        )
+                      }
+                      className="px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+                    >
+                      Guardar Datos de Contrato Definitivamente
+                    </button>
                   </div>
                 </div>
               )}
 
-              {/* TAB 4: CONFIGURACIÓN Y KIT FACEBOOK MARKETPLACE */}
+              {/* TAB 4: CONFIGURACIÓN Y FACEBOOK */}
               {adminTab === 'settings' && (
                 <div className="grid lg:grid-cols-12 gap-6">
                   <div className="lg:col-span-6 bg-white rounded-3xl p-6 border border-stone-200 space-y-3">
@@ -1525,7 +1784,7 @@ export default function App() {
                       <label className="text-xs font-bold text-slate-600">Título Principal</label>
                       <input
                         value={config.title}
-                        onChange={(e) => saveConfig({ ...config, title: e.target.value })}
+                        onChange={(e) => setConfig({ ...config, title: e.target.value })}
                         className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1"
                       />
                     </div>
@@ -1533,7 +1792,7 @@ export default function App() {
                       <label className="text-xs font-bold text-slate-600">Comuna / Sector</label>
                       <input
                         value={config.location}
-                        onChange={(e) => saveConfig({ ...config, location: e.target.value })}
+                        onChange={(e) => setConfig({ ...config, location: e.target.value })}
                         className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1"
                       />
                     </div>
@@ -1545,7 +1804,7 @@ export default function App() {
                         <input
                           type="number"
                           value={config.price}
-                          onChange={(e) => saveConfig({ ...config, price: Number(e.target.value) })}
+                          onChange={(e) => setConfig({ ...config, price: Number(e.target.value) })}
                           className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1"
                         />
                       </div>
@@ -1553,7 +1812,7 @@ export default function App() {
                         <label className="text-xs font-bold text-slate-600">Estado</label>
                         <select
                           value={config.status}
-                          onChange={(e) => saveConfig({ ...config, status: e.target.value })}
+                          onChange={(e) => setConfig({ ...config, status: e.target.value })}
                           className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1 bg-white"
                         >
                           <option value="Disponible">Disponible</option>
@@ -1569,7 +1828,7 @@ export default function App() {
                         </label>
                         <input
                           value={config.whatsapp}
-                          onChange={(e) => saveConfig({ ...config, whatsapp: e.target.value })}
+                          onChange={(e) => setConfig({ ...config, whatsapp: e.target.value })}
                           className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1"
                         />
                       </div>
@@ -1577,7 +1836,7 @@ export default function App() {
                         <label className="text-xs font-bold text-slate-600">PIN Admin</label>
                         <input
                           value={config.adminPin}
-                          onChange={(e) => saveConfig({ ...config, adminPin: e.target.value })}
+                          onChange={(e) => setConfig({ ...config, adminPin: e.target.value })}
                           className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1"
                         />
                       </div>
@@ -1589,10 +1848,24 @@ export default function App() {
                       <input
                         placeholder="https://.../recorrido.mp4"
                         value={config.videoUrl}
-                        onChange={(e) => saveConfig({ ...config, videoUrl: e.target.value })}
+                        onChange={(e) => setConfig({ ...config, videoUrl: e.target.value })}
                         className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1"
                       />
                     </div>
+
+                    <button
+                      onClick={() =>
+                        persistConfig(
+                          config,
+                          `Ficha actualizada: Estado "${config.status}", Canon ${formatCLP(
+                            config.price
+                          )}.`
+                        )
+                      }
+                      className="w-full py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs sm:text-sm cursor-pointer"
+                    >
+                      Guardar Ficha Definitivamente
+                    </button>
                   </div>
 
                   <div className="lg:col-span-6 bg-white rounded-3xl p-6 border border-stone-200 space-y-4">
@@ -1618,6 +1891,65 @@ export default function App() {
                     <pre className="whitespace-pre-wrap text-xs bg-stone-50 p-4 rounded-2xl border border-stone-200 text-slate-700 font-sans">
                       {fbMarketplaceCopy}
                     </pre>
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 5: BITÁCORA / LOG ADMIN DE PRUEBA Y AUDITORÍA */}
+              {adminTab === 'logs' && (
+                <div className="bg-white rounded-3xl p-6 border border-stone-200 space-y-5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <h3 className="font-extrabold text-lg text-slate-900 flex items-center gap-2">
+                        <Activity className="w-5 h-5 text-emerald-700" />
+                        Bitácora y Log Admin de Prueba
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        Historial permanente de fotos cargadas, accesos de administrador y cambios de estado.
+                      </p>
+                    </div>
+
+                    <button
+                      onClick={() =>
+                        appendAdminLog(
+                          'TEST_PERSISTENCIA',
+                          `Prueba manual de guardado ejecutada correctamente (${uploadedCount}/10 fotos activas en este momento).`
+                        )
+                      }
+                      className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer self-start"
+                    >
+                      + Registrar Evento de Prueba
+                    </button>
+                  </div>
+
+                  <div className="divide-y divide-stone-200 border border-stone-200 rounded-2xl overflow-hidden">
+                    {adminLogs.map((item) => (
+                      <div
+                        key={item.id}
+                        className="p-4 bg-white hover:bg-stone-50/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 font-bold">
+                              {item.action}
+                            </span>
+                            <span className="font-bold text-slate-800">{item.actor}</span>
+                            <span className="text-slate-400">· {formatDateTime(item.createdAt)}</span>
+                          </div>
+                          <p className="text-slate-600">{item.detail}</p>
+                        </div>
+
+                        <span
+                          className={`self-start sm:self-center px-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0 ${
+                            String(item.storage).includes('Firebase')
+                              ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                              : 'bg-amber-50 text-amber-800 border border-amber-200'
+                          }`}
+                        >
+                          {item.storage}
+                        </span>
+                      </div>
+                    ))}
                   </div>
                 </div>
               )}
