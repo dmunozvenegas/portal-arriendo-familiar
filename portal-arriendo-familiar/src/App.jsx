@@ -30,7 +30,12 @@ import {
   Database,
   HardDrive,
   UserCheck,
-  RefreshCw
+  RefreshCw,
+  Navigation,
+  ExternalLink,
+  Mail,
+  KeyRound,
+  UserPlus
 } from 'lucide-react';
 
 // ============================================================================
@@ -184,14 +189,19 @@ const TOUR_STATIONS = [
 const DEFAULT_CONFIG = {
   title: 'Casa Familiar 2 Pisos — Climatizada y Equipada',
   location: 'Sector Residencial Tranquilo · Trato Directo Dueño',
+  mapQuery: 'San Pedro de la Paz, Chile',
+  mapZoom: 15,
+  nearbyPlaces: [
+    'Locomoción colectiva y vías principales a pocos minutos',
+    'Cercano a supermercados, farmacias y comercio local',
+    'Barrio residencial familiar, próximo a colegios y áreas verdes'
+  ],
   price: 650000,
   status: 'Disponible',
   bedrooms: 3,
   bathrooms: 2,
   parking: 1,
   whatsapp: '56912345678',
-  adminUser: 'admin.familia',
-  adminPin: '1234',
   videoUrl: '',
   requirements: [
     'Acreditar renta líquida mensual equivalente a 3 veces el valor del arriendo (se puede complementar renta familiar).',
@@ -202,12 +212,29 @@ const DEFAULT_CONFIG = {
   ]
 };
 
+const DEFAULT_LOCAL_ADMINS = [
+  {
+    email: 'diego.munoz.venegas@gmail.com',
+    name: 'Diego Muñoz Venegas',
+    role: 'Administrador',
+    active: true,
+    localCode: '1234'
+  },
+  {
+    email: 'pamela.venegasmoya@gmail.com',
+    name: 'Pamela Venegas Moya',
+    role: 'Propietaria / Admin',
+    active: true,
+    localCode: '1234'
+  }
+];
+
 const INITIAL_TEST_LOGS = [
   {
     id: 'log_seed_prueba',
-    action: 'LOG_ADMIN_PRUEBA',
-    actor: 'admin.familia (Prueba)',
-    detail: 'Registro inicial de prueba activo. Al conectar DATABASE_URL de Neon en Vercel, todos los eventos y fotos quedan almacenados en PostgreSQL.',
+    action: 'CONTROL_ACCESO_ACTIVO',
+    actor: 'sistema@local',
+    detail: 'Lista blanca configurada para diego.munoz.venegas@gmail.com y pamela.venegasmoya@gmail.com.',
     storage: 'Local (Esperando Neon)',
     createdAt: Date.now()
   }
@@ -253,10 +280,35 @@ const formatCLP = (num) =>
   }).format(Number(num) || 0);
 
 const formatDateTime = (ts) =>
-  new Intl.DateTimeFormat('es-CL', {
-    dateStyle: 'short',
-    timeStyle: 'medium'
-  }).format(new Date(Number(ts) || Date.now()));
+  ts
+    ? new Intl.DateTimeFormat('es-CL', {
+        dateStyle: 'short',
+        timeStyle: 'short'
+      }).format(new Date(Number(ts)))
+    : 'Sin ingresos aún';
+
+const buildMapEmbedUrl = (rawQuery, zoom = 15) => {
+  const clean = String(rawQuery || '').trim();
+  if (!clean) {
+    return `https://maps.google.com/maps?q=Chile&t=&z=5&ie=UTF8&iwloc=&output=embed`;
+  }
+  const iframeMatch = clean.match(/src=["']([^"']+)["']/i);
+  if (iframeMatch && iframeMatch[1]) {
+    return iframeMatch[1];
+  }
+  if (clean.startsWith('https://www.google.com/maps/embed')) {
+    return clean;
+  }
+  return `https://maps.google.com/maps?q=${encodeURIComponent(clean)}&t=&z=${Number(zoom) || 15}&ie=UTF8&iwloc=&output=embed`;
+};
+
+const buildMapExternalUrl = (rawQuery, fallbackLocation) => {
+  const clean = String(rawQuery || fallbackLocation || 'Chile').trim();
+  if (clean.includes('<iframe') || clean.startsWith('https://www.google.com/maps/embed')) {
+    return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(fallbackLocation || 'Chile')}`;
+  }
+  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(clean)}`;
+};
 
 const compressImageFile = (file) =>
   new Promise((resolve, reject) => {
@@ -284,32 +336,28 @@ const compressImageFile = (file) =>
     reader.readAsDataURL(file);
   });
 
-async function callNeonApi(payload) {
-  const res = await fetch('/api/portal', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload)
-  });
-  const contentType = res.headers.get('content-type') || '';
-  if (!res.ok || !contentType.includes('application/json')) {
-    throw new Error('API Neon no disponible en este entorno');
-  }
-  return res.json();
-}
-
 export default function App() {
   const [view, setView] = useState('public');
   const [neonConnected, setNeonConnected] = useState(false);
   const [loadingCloud, setLoadingCloud] = useState(true);
 
-  const [adminUnlocked, setAdminUnlocked] = useState(
-    () => localStorage.getItem('arriendo_admin_session') === 'active'
+  // Autenticación por correo autorizado
+  const [adminToken, setAdminToken] = useState(
+    () => localStorage.getItem('arriendo_admin_token') || ''
   );
-  const [currentAdminActor, setCurrentAdminActor] = useState(
-    () => localStorage.getItem('arriendo_admin_actor') || 'admin.familia'
-  );
-  const [loginUserInput, setLoginUserInput] = useState('admin.familia');
-  const [pinInput, setPinInput] = useState('');
+  const [currentAdmin, setCurrentAdmin] = useState(() => {
+    try {
+      const saved = localStorage.getItem('arriendo_admin_profile');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginError, setLoginError] = useState('');
+  const [loginLoading, setLoginLoading] = useState(false);
+
   const [adminTab, setAdminTab] = useState('photos');
 
   const [config, setConfig] = useState(() => {
@@ -337,6 +385,21 @@ export default function App() {
     return saved ? JSON.parse(saved) : INITIAL_TEST_LOGS;
   });
 
+  const [adminsList, setAdminsList] = useState(() => {
+    const saved = localStorage.getItem('arriendo_local_admins');
+    return saved ? JSON.parse(saved) : DEFAULT_LOCAL_ADMINS;
+  });
+
+  // Formulario para autorizar nuevos correos o cambiar claves
+  const [newAdminForm, setNewAdminForm] = useState({
+    targetEmail: '',
+    name: '',
+    role: 'Admin Familiar',
+    password: ''
+  });
+  const [passwordEditEmail, setPasswordEditEmail] = useState(null);
+  const [passwordEditValue, setPasswordEditValue] = useState('');
+
   const [activeStationIdx, setActiveStationIdx] = useState(0);
   const [isAutoPlaying, setIsAutoPlaying] = useState(false);
   const [activeHotspot, setActiveHotspot] = useState(null);
@@ -357,11 +420,43 @@ export default function App() {
   const [savedToast, setSavedToast] = useState('');
   const bulkInputRef = useRef(null);
 
-  // Cargar datos reales desde Neon Serverless Postgres
-  const fetchFromNeon = async () => {
+  const adminUnlocked = Boolean(adminToken && currentAdmin);
+
+  const callNeonApi = async (payload, tokenOverride) => {
+    const activeToken = tokenOverride !== undefined ? tokenOverride : adminToken;
+    const headers = { 'Content-Type': 'application/json' };
+    if (activeToken) {
+      headers.Authorization = `Bearer ${activeToken}`;
+    }
+
+    const res = await fetch('/api/portal', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload)
+    });
+
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      throw new Error('API Neon no disponible en modo local');
+    }
+
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data.error || 'Error en la operación');
+    }
+    return data;
+  };
+
+  const fetchFromNeon = async (tokenOverride) => {
     setLoadingCloud(true);
+    const activeToken = tokenOverride !== undefined ? tokenOverride : adminToken;
     try {
-      const res = await fetch('/api/portal');
+      const headers = {};
+      if (activeToken) {
+        headers.Authorization = `Bearer ${activeToken}`;
+      }
+
+      const res = await fetch('/api/portal', { headers });
       const contentType = res.headers.get('content-type') || '';
       if (!res.ok || !contentType.includes('application/json')) {
         setNeonConnected(false);
@@ -377,6 +472,19 @@ export default function App() {
       }
 
       setNeonConnected(true);
+
+      // Si tenía un token guardado pero su correo fue revocado o expiró, cerrar sesión
+      if (activeToken && !data.authenticated) {
+        setAdminToken('');
+        setCurrentAdmin(null);
+        localStorage.removeItem('arriendo_admin_token');
+        localStorage.removeItem('arriendo_admin_profile');
+      }
+
+      if (data.currentAdmin) {
+        setCurrentAdmin(data.currentAdmin);
+        localStorage.setItem('arriendo_admin_profile', JSON.stringify(data.currentAdmin));
+      }
 
       if (data.config) {
         const mergedConfig = { ...DEFAULT_CONFIG, ...data.config };
@@ -400,6 +508,9 @@ export default function App() {
       if (Array.isArray(data.logs) && data.logs.length > 0) {
         setAdminLogs(data.logs);
       }
+      if (Array.isArray(data.admins) && data.admins.length > 0) {
+        setAdminsList(data.admins);
+      }
     } catch {
       setNeonConnected(false);
     } finally {
@@ -420,17 +531,22 @@ export default function App() {
     return () => clearInterval(timer);
   }, [isAutoPlaying]);
 
-  // Guardar registro en tabla portal_admin_logs de Neon
-  const appendAdminLog = async (action, detail, actorOverride) => {
+  const showToast = (msg) => {
+    setSavedToast(msg);
+    setTimeout(() => setSavedToast(''), 3200);
+  };
+
+  const appendAdminLog = async (action, detail) => {
+    const actorEmail = currentAdmin?.email || 'admin@local';
     const entry = {
       action,
-      actor: actorOverride || currentAdminActor || 'admin.familia',
+      actor: actorEmail,
       detail,
       storage: neonConnected ? 'Definitivo (Neon Postgres)' : 'Local (Este Navegador)',
       createdAt: Date.now()
     };
 
-    if (neonConnected) {
+    if (neonConnected && adminToken) {
       try {
         const resp = await callNeonApi({ type: 'append_log', entry });
         if (resp?.log) {
@@ -455,6 +571,170 @@ export default function App() {
     return slot ? slot.fallback : PHOTO_SLOTS[0].fallback;
   };
 
+  // INICIO DE SESIÓN CON CORREO AUTORIZADO
+  const handleAdminLogin = async (e) => {
+    e.preventDefault();
+    setLoginError('');
+    setLoginLoading(true);
+
+    const cleanEmail = loginEmail.trim().toLowerCase();
+    const cleanPass = loginPassword;
+
+    try {
+      if (neonConnected) {
+        const resp = await callNeonApi(
+          { type: 'admin_login', email: cleanEmail, password: cleanPass },
+          ''
+        );
+        setAdminToken(resp.token);
+        setCurrentAdmin(resp.admin);
+        localStorage.setItem('arriendo_admin_token', resp.token);
+        localStorage.setItem('arriendo_admin_profile', JSON.stringify(resp.admin));
+        setLoginPassword('');
+        await fetchFromNeon(resp.token);
+      } else {
+        // Respaldo si se prueba localmente sin DATABASE_URL
+        const found = adminsList.find((a) => a.email.toLowerCase() === cleanEmail);
+        if (!found || !found.active) {
+          throw new Error('Este correo electrónico no tiene permisos para acceder al panel.');
+        }
+        if ((found.localCode || '1234') !== cleanPass) {
+          throw new Error('Clave de acceso incorrecta.');
+        }
+        const localProfile = { email: found.email, name: found.name, role: found.role };
+        setAdminToken('local_session_token');
+        setCurrentAdmin(localProfile);
+        localStorage.setItem('arriendo_admin_token', 'local_session_token');
+        localStorage.setItem('arriendo_admin_profile', JSON.stringify(localProfile));
+        setLoginPassword('');
+      }
+    } catch (err) {
+      setLoginError(err.message || 'No fue posible iniciar sesión.');
+    } finally {
+      setLoginLoading(false);
+    }
+  };
+
+  const handleAdminLogout = async () => {
+    if (adminUnlocked) {
+      await appendAdminLog('LOGOUT_ADMIN', `Cierre de sesión de ${currentAdmin?.email}.`);
+    }
+    setAdminToken('');
+    setCurrentAdmin(null);
+    localStorage.removeItem('arriendo_admin_token');
+    localStorage.removeItem('arriendo_admin_profile');
+  };
+
+  // GESTIÓN DE CORREOS AUTORIZADOS
+  const handleAddOrUpdateAdmin = async (e) => {
+    e.preventDefault();
+    const targetEmail = newAdminForm.targetEmail.trim().toLowerCase();
+    if (!targetEmail || !newAdminForm.password) return;
+
+    try {
+      if (neonConnected) {
+        const resp = await callNeonApi({
+          type: 'upsert_admin',
+          ...newAdminForm,
+          targetEmail
+        });
+        if (resp?.admins) setAdminsList(resp.admins);
+        await fetchFromNeon();
+      } else {
+        const next = [
+          ...adminsList.filter((a) => a.email !== targetEmail),
+          {
+            email: targetEmail,
+            name: newAdminForm.name || targetEmail,
+            role: newAdminForm.role,
+            active: true,
+            localCode: newAdminForm.password
+          }
+        ];
+        setAdminsList(next);
+        localStorage.setItem('arriendo_local_admins', JSON.stringify(next));
+      }
+      setNewAdminForm({ targetEmail: '', name: '', role: 'Admin Familiar', password: '' });
+      showToast(`Acceso habilitado para ${targetEmail}`);
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+
+  const handleChangeAdminPassword = async (adminItem) => {
+    if (!passwordEditValue.trim()) return;
+    try {
+      if (neonConnected) {
+        const resp = await callNeonApi({
+          type: 'upsert_admin',
+          targetEmail: adminItem.email,
+          name: adminItem.name,
+          role: adminItem.role,
+          password: passwordEditValue.trim()
+        });
+        if (resp?.admins) setAdminsList(resp.admins);
+        await fetchFromNeon();
+      } else {
+        const next = adminsList.map((a) =>
+          a.email === adminItem.email ? { ...a, localCode: passwordEditValue.trim() } : a
+        );
+        setAdminsList(next);
+        localStorage.setItem('arriendo_local_admins', JSON.stringify(next));
+      }
+      setPasswordEditEmail(null);
+      setPasswordEditValue('');
+      showToast(`Clave actualizada para ${adminItem.email}`);
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+
+  const handleToggleAdmin = async (adminItem) => {
+    try {
+      if (neonConnected) {
+        const resp = await callNeonApi({
+          type: 'toggle_admin',
+          targetEmail: adminItem.email,
+          active: !adminItem.active
+        });
+        if (resp?.admins) setAdminsList(resp.admins);
+      } else {
+        if (adminItem.email === currentAdmin?.email) {
+          alert('No puedes suspender tu propio correo en uso.');
+          return;
+        }
+        const next = adminsList.map((a) =>
+          a.email === adminItem.email ? { ...a, active: !a.active } : a
+        );
+        setAdminsList(next);
+        localStorage.setItem('arriendo_local_admins', JSON.stringify(next));
+      }
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+
+  const handleDeleteAdmin = async (targetEmail) => {
+    if (!window.confirm(`¿Quitar el acceso al portal para ${targetEmail}?`)) return;
+    try {
+      if (neonConnected) {
+        const resp = await callNeonApi({ type: 'delete_admin', targetEmail });
+        if (resp?.admins) setAdminsList(resp.admins);
+      } else {
+        if (targetEmail === currentAdmin?.email) {
+          alert('No puedes eliminar tu propio correo activo.');
+          return;
+        }
+        const next = adminsList.filter((a) => a.email !== targetEmail);
+        setAdminsList(next);
+        localStorage.setItem('arriendo_local_admins', JSON.stringify(next));
+      }
+      showToast(`Acceso revocado para ${targetEmail}`);
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+
   const persistConfig = async (nextConfig, logNote) => {
     setConfig(nextConfig);
     localStorage.setItem('arriendo_config', JSON.stringify(nextConfig));
@@ -462,9 +742,8 @@ export default function App() {
       await callNeonApi({ type: 'save_state', key: 'config', data: nextConfig });
     }
     if (logNote) {
-      await appendAdminLog('FICHA_GUARDADA', logNote);
-      setSavedToast('Ficha guardada definitivamente en Neon');
-      setTimeout(() => setSavedToast(''), 3000);
+      await appendAdminLog('FICHA_Y_UBICACION', logNote);
+      showToast('Ficha y ubicación guardadas definitivamente en Neon');
     }
   };
 
@@ -476,12 +755,10 @@ export default function App() {
     }
     if (logNote) {
       await appendAdminLog('CONTRATO_ACTUALIZADO', logNote);
-      setSavedToast('Contrato guardado en Neon');
-      setTimeout(() => setSavedToast(''), 3000);
+      showToast('Contrato guardado en Neon');
     }
   };
 
-  // Subida masiva y guardado definitivo en tabla portal_photos de Neon
   const handleBulkUpload = async (e) => {
     const files = Array.from(e.target.files || []);
     if (!files.length) return;
@@ -517,8 +794,7 @@ export default function App() {
           slotId: targetSlot.id,
           slotLabel: targetSlot.label,
           dataUrl: compressed,
-          sizeKB,
-          updatedBy: currentAdminActor
+          sizeKB
         });
       }
     }
@@ -530,15 +806,13 @@ export default function App() {
 
     await appendAdminLog(
       'FOTOS_ALMACENADAS',
-      `Se cargaron ${files.length} fotografía(s) (${totalKB} KB optimizados). Destino: ${
-        neonConnected ? 'Tabla portal_photos en Neon Postgres' : 'Memoria local del navegador'
-      }.`
+      `Cargó ${files.length} fotografía(s) (${totalKB} KB optimizados).`
     );
 
     setUploadingMsg(
       neonConnected
-        ? `¡${files.length} foto(s) almacenadas definitivamente en Neon Postgres!`
-        : `¡${files.length} foto(s) cargadas localmente! (Agrega DATABASE_URL en Vercel para Neon)`
+        ? `¡${files.length} foto(s) almacenadas en Neon por ${currentAdmin?.email}!`
+        : `¡${files.length} foto(s) cargadas localmente!`
     );
     setTimeout(() => setUploadingMsg(''), 4500);
   };
@@ -562,44 +836,17 @@ export default function App() {
         slotId,
         slotLabel: slot?.label || slotId,
         dataUrl: compressed,
-        sizeKB,
-        updatedBy: currentAdminActor
+        sizeKB
       });
     }
 
     await appendAdminLog(
       'FOTO_INDIVIDUAL',
-      `Fotografía "${slot?.label || slotId}" actualizada (${sizeKB} KB).`
+      `Reemplazó fotografía "${slot?.label || slotId}" (${sizeKB} KB).`
     );
 
     setUploadingMsg('¡Fotografía almacenada!');
     setTimeout(() => setUploadingMsg(''), 2500);
-  };
-
-  const handleAdminLogin = async (e) => {
-    e.preventDefault();
-    const expectedPin = config.adminPin || '1234';
-    if (pinInput === expectedPin) {
-      const actor = loginUserInput.trim() || 'admin.familia';
-      setCurrentAdminActor(actor);
-      setAdminUnlocked(true);
-      localStorage.setItem('arriendo_admin_session', 'active');
-      localStorage.setItem('arriendo_admin_actor', actor);
-      setPinInput('');
-      await appendAdminLog(
-        'LOGIN_ADMIN',
-        `Inicio de sesión en Panel Familiar con usuario "${actor}".`,
-        actor
-      );
-    } else {
-      alert('PIN incorrecto. Para el acceso de prueba usa 1234.');
-    }
-  };
-
-  const handleAdminLogout = async () => {
-    await appendAdminLog('LOGOUT_ADMIN', `Cierre de sesión manual de "${currentAdminActor}".`);
-    setAdminUnlocked(false);
-    localStorage.removeItem('arriendo_admin_session');
   };
 
   const handleLeadSubmit = async (e) => {
@@ -613,8 +860,8 @@ export default function App() {
     };
 
     if (neonConnected) {
-      const resp = await callNeonApi({ type: 'create_lead', lead: newLead });
-      if (resp?.lead) {
+      const resp = await callNeonApi({ type: 'create_lead', lead: newLead }, '');
+      if (resp?.lead && adminUnlocked) {
         setLeads((prev) => [resp.lead, ...prev]);
       }
     } else {
@@ -622,12 +869,6 @@ export default function App() {
       setLeads(updated);
       localStorage.setItem('arriendo_leads', JSON.stringify(updated));
     }
-
-    await appendAdminLog(
-      'NUEVA_CONSULTA_PUBLICA',
-      `Interesado "${leadForm.name}" (${leadForm.phone}) envió solicitud desde el portal.`,
-      'Portal Público'
-    );
 
     setFormSent(true);
   };
@@ -643,7 +884,7 @@ export default function App() {
     if (patch.stage) {
       await appendAdminLog(
         'CRM_ETAPA',
-        `Candidato "${leadName || id}" movido a etapa "${patch.stage}".`
+        `Movió a "${leadName || id}" a etapa "${patch.stage}".`
       );
     }
   };
@@ -656,13 +897,13 @@ export default function App() {
     if (neonConnected && !String(id).startsWith('local_')) {
       await callNeonApi({ type: 'delete_lead', id });
     }
-    await appendAdminLog('CRM_ELIMINADO', `Consulta de "${leadName || id}" eliminada.`);
+    await appendAdminLog('CRM_ELIMINADO', `Eliminó consulta de "${leadName || id}".`);
   };
 
   const openPrintableContract = async () => {
     await appendAdminLog(
       'BORRADOR_CONTRATO_PDF',
-      `Generación de borrador imprimible para arrendatario "${contract.tenantName || 'Sin nombre'}".`
+      `Generó borrador imprimible para arrendatario "${contract.tenantName || 'Sin nombre'}".`
     );
     const win = window.open('', '_blank');
     if (!win) return;
@@ -709,6 +950,14 @@ export default function App() {
       ? PHOTO_SLOTS
       : PHOTO_SLOTS.filter((s) => s.category === galleryFilter);
 
+  const nearbyList = Array.isArray(config.nearbyPlaces)
+    ? config.nearbyPlaces.filter((line) => String(line).trim() !== '')
+    : DEFAULT_CONFIG.nearbyPlaces;
+
+  const activeMapQuery = config.mapQuery || config.location;
+  const mapEmbedUrl = buildMapEmbedUrl(activeMapQuery, config.mapZoom);
+  const mapExternalUrl = buildMapExternalUrl(activeMapQuery, config.location);
+
   const siteUrl =
     typeof window !== 'undefined'
       ? window.location.origin
@@ -725,7 +974,10 @@ export default function App() {
 ✅ ${config.bathrooms} Baños completos (cabina con hidromasaje + segundo baño con tina)
 ✅ Bodega cerrada bajo escalera y acceso a patio
 
-🎥 Recorre la casa habitación por habitación en nuestro Tour Interactivo, revisa requisitos y agenda visita aquí:
+🗺️ Entorno y conectividad:
+${nearbyList.map((p) => `• ${p}`).join('\n')}
+
+🎥 Recorre la casa habitación por habitación en nuestro Tour Interactivo, revisa el mapa del sector y agenda visita aquí:
 👉 ${siteUrl}`;
 
   const copyText = (key, text) => {
@@ -784,7 +1036,7 @@ export default function App() {
               ) : (
                 <>
                   <Lock className="w-4 h-4" /> Admin Familiar
-                  {leads.filter((l) => l.stage === 'Nueva').length > 0 && (
+                  {adminUnlocked && leads.filter((l) => l.stage === 'Nueva').length > 0 && (
                     <span className="ml-1 px-1.5 py-0.5 text-[10px] rounded-full bg-emerald-600 text-white">
                       {leads.filter((l) => l.stage === 'Nueva').length}
                     </span>
@@ -816,10 +1068,16 @@ export default function App() {
                 {config.title}
               </h1>
 
-              <p className="text-slate-600 flex items-center gap-1.5 text-sm sm:text-base">
+              <a
+                href="#ubicacion"
+                className="inline-flex items-center gap-1.5 text-slate-600 hover:text-emerald-700 text-sm sm:text-base transition group"
+              >
                 <MapPin className="w-4 h-4 text-emerald-700 shrink-0" />
-                {config.location}
-              </p>
+                <span className="underline decoration-stone-300 group-hover:decoration-emerald-600 underline-offset-4">
+                  {config.location}
+                </span>
+                <span className="text-xs font-semibold text-emerald-700 ml-1">Ver mapa →</span>
+              </a>
 
               <div className="pt-1 flex items-baseline gap-2">
                 <span className="text-3xl sm:text-4xl font-black text-emerald-700">
@@ -865,6 +1123,12 @@ export default function App() {
                   className="px-5 py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-semibold text-sm flex items-center gap-2 shadow-sm transition"
                 >
                   <Play className="w-4 h-4" /> Iniciar Tour Interactivo
+                </a>
+                <a
+                  href="#ubicacion"
+                  className="px-4 py-3 rounded-xl bg-stone-100 hover:bg-stone-200 text-slate-800 font-semibold text-sm flex items-center gap-2 transition"
+                >
+                  <MapPin className="w-4 h-4 text-emerald-700" /> Ubicación
                 </a>
                 <a
                   href="#agendar-visita"
@@ -1091,6 +1355,72 @@ export default function App() {
             </div>
           </section>
 
+          {/* UBICACIÓN REFERENCIAL Y CONECTIVIDAD */}
+          <section
+            id="ubicacion"
+            className="bg-white rounded-3xl p-6 sm:p-8 border border-stone-200 shadow-xs grid lg:grid-cols-12 gap-8 items-center"
+          >
+            <div className="lg:col-span-5 space-y-4">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 text-xs font-bold">
+                <Navigation className="w-3.5 h-3.5" /> Ubicación y Entorno
+              </span>
+
+              <h2 className="text-2xl font-extrabold text-slate-900">
+                {config.location}
+              </h2>
+
+              <p className="text-xs sm:text-sm text-slate-600">
+                Por seguridad familiar, el mapa muestra el <strong>sector referencial</strong> de la propiedad. La numeración exacta se envía directamente por WhatsApp al confirmar tu visita.
+              </p>
+
+              <div className="space-y-2.5 pt-1">
+                <p className="text-xs font-bold uppercase tracking-wider text-slate-500">
+                  Conectividad y Servicios Cercanos
+                </p>
+                <ul className="space-y-2">
+                  {nearbyList.map((place, idx) => (
+                    <li
+                      key={idx}
+                      className="flex items-start gap-2.5 text-sm text-slate-700 bg-stone-50 p-2.5 rounded-xl border border-stone-200/80"
+                    >
+                      <MapPin className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+                      <span>{place}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <div className="pt-2 flex flex-wrap gap-3">
+                <a
+                  href={mapExternalUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-4 py-2.5 rounded-xl bg-stone-100 hover:bg-stone-200 text-slate-800 text-xs sm:text-sm font-semibold inline-flex items-center gap-2 transition"
+                >
+                  <ExternalLink className="w-4 h-4 text-emerald-700" /> Abrir sector en Google Maps
+                </a>
+                <a
+                  href="#agendar-visita"
+                  className="px-4 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-2 transition"
+                >
+                  <Calendar className="w-4 h-4" /> Solicitar Dirección y Visita
+                </a>
+              </div>
+            </div>
+
+            <div className="lg:col-span-7">
+              <div className="rounded-2xl overflow-hidden border border-stone-200 shadow-xs bg-stone-100 aspect-16/11 sm:aspect-16/10">
+                <iframe
+                  title="Mapa de ubicación referencial"
+                  src={mapEmbedUrl}
+                  className="w-full h-full border-0"
+                  loading="lazy"
+                  referrerPolicy="no-referrer-when-downgrade"
+                />
+              </div>
+            </div>
+          </section>
+
           {/* REQUISITOS + FORMULARIO */}
           <section id="agendar-visita" className="grid lg:grid-cols-12 gap-8">
             <div className="lg:col-span-5 bg-white rounded-3xl p-6 border border-stone-200 space-y-4">
@@ -1131,7 +1461,7 @@ export default function App() {
                   <div className="pt-2 flex flex-wrap justify-center gap-3">
                     <a
                       href={`https://wa.me/${config.whatsapp.replace(/\D/g, '')}?text=${encodeURIComponent(
-                        `Hola, soy ${leadForm.name}. Acabo de completar mi consulta en el portal por la casa en arriendo (${formatCLP(
+                        `Hola, soy ${leadForm.name}. Acabo de completar mi consulta en el portal por la casa en arriendo en ${config.location} (${formatCLP(
                           config.price
                         )}) y me gustaría coordinar visita.`
                       )}`}
@@ -1266,7 +1596,7 @@ export default function App() {
       )}
 
       {/* ===================================================================== */}
-      {/* PANEL DE ADMINISTRACIÓN FAMILIAR CONECTADO A NEON                     */}
+      {/* PANEL DE ADMINISTRACIÓN RESTRINGIDO POR CORREOS AUTORIZADOS           */}
       {/* ===================================================================== */}
       {view === 'admin' && (
         <main className="max-w-6xl mx-auto px-4 py-8">
@@ -1276,69 +1606,67 @@ export default function App() {
                 <div className="w-12 h-12 rounded-2xl bg-slate-900 text-white flex items-center justify-center mx-auto">
                   <Lock className="w-6 h-6" />
                 </div>
-                <h2 className="text-xl font-extrabold text-slate-900">Acceso Admin Familiar</h2>
+                <h2 className="text-xl font-extrabold text-slate-900">Acceso Restringido</h2>
                 <p className="text-xs text-slate-500">
-                  Inicia sesión para almacenar las 10 fotos en Neon Postgres y consultar la bitácora de auditoría.
+                  Ingresa con tu correo electrónico autorizado y tu clave personal para administrar la propiedad.
                 </p>
               </div>
 
-              <div className="p-3.5 rounded-2xl bg-stone-50 border border-stone-200 flex items-center justify-between gap-2 text-xs">
-                <div>
-                  <p className="font-bold text-slate-800">Credenciales Admin de Prueba</p>
-                  <p className="text-slate-500">
-                    Usuario: <strong>admin.familia</strong> · PIN: <strong>{config.adminPin || '1234'}</strong>
-                  </p>
+              {loginError && (
+                <div className="p-3.5 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold">
+                  {loginError}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLoginUserInput('admin.familia');
-                    setPinInput(config.adminPin || '1234');
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold cursor-pointer shrink-0"
-                >
-                  Autocompletar
-                </button>
-              </div>
+              )}
 
-              <form onSubmit={handleAdminLogin} className="space-y-3">
+              <form onSubmit={handleAdminLogin} className="space-y-4">
                 <div>
-                  <label className="block text-xs font-bold text-slate-600 mb-1">
-                    Usuario Administrador
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Correo Electrónico Autorizado
                   </label>
-                  <input
-                    type="text"
-                    required
-                    value={loginUserInput}
-                    onChange={(e) => setLoginUserInput(e.target.value)}
-                    placeholder="admin.familia"
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-stone-300 text-sm"
-                  />
+                  <div className="relative">
+                    <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+                    <input
+                      type="email"
+                      required
+                      autoComplete="email"
+                      value={loginEmail}
+                      onChange={(e) => setLoginEmail(e.target.value)}
+                      placeholder="nombre@gmail.com"
+                      className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-stone-300 text-sm focus:outline-none focus:border-emerald-600"
+                    />
+                  </div>
                 </div>
+
                 <div>
-                  <label className="block text-xs font-bold text-slate-600 mb-1">
-                    PIN de Acceso
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Clave Personal de Acceso
                   </label>
-                  <input
-                    type="password"
-                    required
-                    placeholder="Ingresa PIN (1234)"
-                    value={pinInput}
-                    onChange={(e) => setPinInput(e.target.value)}
-                    className="w-full px-3.5 py-2.5 rounded-xl border border-stone-300 text-sm tracking-widest"
-                  />
+                  <div className="relative">
+                    <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+                    <input
+                      type="password"
+                      required
+                      autoComplete="current-password"
+                      placeholder="••••••••"
+                      value={loginPassword}
+                      onChange={(e) => setLoginPassword(e.target.value)}
+                      className="w-full pl-10 pr-3.5 py-2.5 rounded-xl border border-stone-300 text-sm focus:outline-none focus:border-emerald-600"
+                    />
+                  </div>
                 </div>
+
                 <button
                   type="submit"
-                  className="w-full py-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-sm cursor-pointer"
+                  disabled={loginLoading}
+                  className="w-full py-3 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white font-bold text-sm cursor-pointer transition"
                 >
-                  Entrar y Registrar Acceso en Log
+                  {loginLoading ? 'Verificando permisos...' : 'Ingresar al Panel Familiar'}
                 </button>
               </form>
             </div>
           ) : (
             <div className="space-y-6">
-              {/* Estado de Conexión con Neon Postgres */}
+              {/* Barra de Estado de Sesión Autorizada */}
               <div
                 className={`p-4 rounded-2xl text-xs flex flex-wrap items-center justify-between gap-3 border ${
                   neonConnected
@@ -1354,29 +1682,29 @@ export default function App() {
                   )}
                   <span>
                     {loadingCloud
-                      ? 'Verificando conexión con Neon Serverless Postgres...'
+                      ? 'Sincronizando permisos y datos con Neon...'
                       : neonConnected
-                      ? 'Conectado a Neon Postgres: Las 10 fotos, interesados, contratos y el Log Admin se guardan definitivamente en tu base SQL.'
-                      : 'Modo Local Activo: Agrega tu variable DATABASE_URL de Neon en Vercel para activar el guardado definitivo en PostgreSQL.'}
+                      ? `Sesión verificada en Neon Postgres (${currentAdmin?.role || 'Admin'}).`
+                      : 'Modo Local Activo (Conecta DATABASE_URL en Vercel para validación en servidor).'}
                   </span>
                 </div>
 
-                <div className="flex items-center gap-2.5">
+                <div className="flex flex-wrap items-center gap-2.5">
                   <button
-                    onClick={fetchFromNeon}
+                    onClick={() => fetchFromNeon()}
                     className="px-2.5 py-1 rounded-lg bg-white/80 border border-stone-200 font-semibold text-slate-700 flex items-center gap-1 cursor-pointer hover:bg-white"
-                    title="Sincronizar con Neon"
                   >
                     <RefreshCw className="w-3.5 h-3.5" /> Sincronizar
                   </button>
-                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/80 border border-stone-200 font-bold text-slate-700">
-                    <UserCheck className="w-3.5 h-3.5 text-emerald-700" /> {currentAdminActor}
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-white border border-stone-200 font-bold text-slate-800">
+                    <UserCheck className="w-3.5 h-3.5 text-emerald-700" />
+                    {currentAdmin?.email}
                   </span>
                   <button
                     onClick={handleAdminLogout}
                     className="underline font-semibold cursor-pointer flex items-center gap-1"
                   >
-                    <Unlock className="w-3.5 h-3.5" /> Salir
+                    <Unlock className="w-3.5 h-3.5" /> Cerrar sesión
                   </button>
                 </div>
               </div>
@@ -1387,13 +1715,14 @@ export default function App() {
                 </div>
               )}
 
-              {/* Pestañas del Admin */}
+              {/* Pestañas del Panel */}
               <div className="flex flex-wrap gap-2">
                 {[
                   { id: 'photos', label: `10 Fotos WhatsApp (${uploadedCount}/10)`, icon: Camera },
                   { id: 'leads', label: `Interesados (${leads.length})`, icon: Users },
                   { id: 'contract', label: 'Contrato y Documentos', icon: FileText },
-                  { id: 'settings', label: 'Editar Ficha y Facebook', icon: Settings },
+                  { id: 'settings', label: 'Ubicación, Ficha y Facebook', icon: Settings },
+                  { id: 'access', label: `Accesos (${adminsList.length})`, icon: KeyRound },
                   { id: 'logs', label: `Log Admin (${adminLogs.length})`, icon: Activity }
                 ].map((t) => {
                   const Icon = t.icon;
@@ -1422,7 +1751,7 @@ export default function App() {
                       Carga Definitiva en Neon (`portal_photos`)
                     </h3>
                     <p className="text-xs sm:text-sm text-slate-600 max-w-xl mx-auto">
-                      Selecciona las 10 fotos juntas (`13.39.28` a `13.39.40`). Cada imagen se optimiza y se inserta como registro permanente en tu tabla PostgreSQL de Neon.
+                      Selecciona las 10 fotos juntas (`13.39.28` a `13.39.40`). Cada carga quedará registrada a nombre de <strong>{currentAdmin?.email}</strong>.
                     </p>
                     <input
                       ref={bulkInputRef}
@@ -1498,7 +1827,7 @@ export default function App() {
                       <Users className="w-10 h-10 text-slate-400 mx-auto" />
                       <h3 className="font-bold text-slate-800">Aún no hay consultas en `portal_leads`</h3>
                       <p className="text-xs text-slate-500">
-                        Cada formulario enviado desde la vista pública se insertará automáticamente en Neon.
+                        Cada formulario enviado desde la vista pública aparecerá aquí para los correos autorizados.
                       </p>
                     </div>
                   ) : (
@@ -1561,7 +1890,7 @@ export default function App() {
                                     tenantPhone: lead.phone,
                                     tenantEmail: lead.email || ''
                                   },
-                                  `Candidato "${lead.name}" traspasado a ficha de contrato.`
+                                  `Traspasó al candidato "${lead.name}" a ficha de contrato.`
                                 );
                                 setAdminTab('contract');
                               }}
@@ -1626,7 +1955,7 @@ export default function App() {
                                 ...contract,
                                 docs: { ...contract.docs, [item.k]: e.target.checked }
                               },
-                              `Documento "${item.label}" marcado como ${
+                              `Marcó documento "${item.label}" como ${
                                 e.target.checked ? 'recibido' : 'pendiente'
                               }.`
                             )
@@ -1655,19 +1984,19 @@ export default function App() {
 
                     <div className="grid sm:grid-cols-2 gap-3">
                       <input
-                        placeholder="Nombre Arrendador (Tu Familiar)"
+                        placeholder="Nombre Arrendador(a)"
                         value={contract.ownerName}
                         onChange={(e) => setContract({ ...contract, ownerName: e.target.value })}
                         className="px-3 py-2 rounded-xl border border-stone-300 text-sm"
                       />
                       <input
-                        placeholder="RUT Arrendador"
+                        placeholder="RUT Arrendador(a)"
                         value={contract.ownerRut}
                         onChange={(e) => setContract({ ...contract, ownerRut: e.target.value })}
                         className="px-3 py-2 rounded-xl border border-stone-300 text-sm"
                       />
                       <input
-                        placeholder="Dirección exacta de la propiedad"
+                        placeholder="Dirección exacta de la propiedad (Privada para el contrato)"
                         value={contract.propertyAddress}
                         onChange={(e) =>
                           setContract({ ...contract, propertyAddress: e.target.value })
@@ -1722,9 +2051,7 @@ export default function App() {
                       onClick={() =>
                         persistContract(
                           contract,
-                          `Datos contractuales guardados para arrendatario "${
-                            contract.tenantName || 'En edición'
-                          }".`
+                          `Guardó datos contractuales para "${contract.tenantName || 'En edición'}".`
                         )
                       }
                       className="px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
@@ -1735,13 +2062,91 @@ export default function App() {
                 </div>
               )}
 
-              {/* TAB 4: CONFIGURACIÓN Y FACEBOOK */}
+              {/* TAB 4: UBICACIÓN, FICHA Y FACEBOOK */}
               {adminTab === 'settings' && (
                 <div className="grid lg:grid-cols-12 gap-6">
-                  <div className="lg:col-span-6 bg-white rounded-3xl p-6 border border-stone-200 space-y-3">
+                  <div className="lg:col-span-7 bg-white rounded-3xl p-6 border border-stone-200 space-y-4">
                     <h3 className="font-extrabold text-lg text-slate-900">
-                      Datos de la Publicación
+                      1. Ubicación Referencial y Mapa
                     </h3>
+
+                    <div className="grid sm:grid-cols-2 gap-3">
+                      <div className="sm:col-span-2">
+                        <label className="text-xs font-bold text-slate-600">
+                          Nombre visible del Sector / Comuna
+                        </label>
+                        <input
+                          placeholder="Ej: Sector Lomas Coloradas, San Pedro de la Paz"
+                          value={config.location}
+                          onChange={(e) => setConfig({ ...config, location: e.target.value })}
+                          className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-2">
+                        <label className="text-xs font-bold text-slate-600">
+                          Punto para centrar Google Maps (plaza, esquina cercana, coordenadas o iframe)
+                        </label>
+                        <input
+                          placeholder="Ej: Av. Michimalonco con Los Claveles, San Pedro de la Paz"
+                          value={config.mapQuery || ''}
+                          onChange={(e) => setConfig({ ...config, mapQuery: e.target.value })}
+                          className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="text-xs font-bold text-slate-600">Zoom del Mapa</label>
+                        <select
+                          value={config.mapZoom || 15}
+                          onChange={(e) =>
+                            setConfig({ ...config, mapZoom: Number(e.target.value) })
+                          }
+                          className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1 bg-white"
+                        >
+                          <option value={13}>13 — Vista amplia de la comuna</option>
+                          <option value={15}>15 — Vista de barrio / sector (Recomendado)</option>
+                          <option value={16}>16 — Calles cercanas</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="rounded-2xl overflow-hidden border border-stone-200 h-48 bg-stone-100">
+                      <iframe
+                        title="Vista previa mapa admin"
+                        src={mapEmbedUrl}
+                        className="w-full h-full border-0"
+                        loading="lazy"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="text-xs font-bold text-slate-600">
+                        Puntos Cercanos y Conectividad (escribe uno por línea)
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={
+                          Array.isArray(config.nearbyPlaces)
+                            ? config.nearbyPlaces.join('\n')
+                            : ''
+                        }
+                        onChange={(e) =>
+                          setConfig({
+                            ...config,
+                            nearbyPlaces: e.target.value.split('\n')
+                          })
+                        }
+                        className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1"
+                      />
+                    </div>
+
+                    <hr className="border-stone-200" />
+
+                    <h3 className="font-extrabold text-lg text-slate-900">
+                      2. Datos Generales de la Publicación
+                    </h3>
+
                     <div>
                       <label className="text-xs font-bold text-slate-600">Título Principal</label>
                       <input
@@ -1750,14 +2155,7 @@ export default function App() {
                         className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1"
                       />
                     </div>
-                    <div>
-                      <label className="text-xs font-bold text-slate-600">Comuna / Sector</label>
-                      <input
-                        value={config.location}
-                        onChange={(e) => setConfig({ ...config, location: e.target.value })}
-                        className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1"
-                      />
-                    </div>
+
                     <div className="grid grid-cols-2 gap-3">
                       <div>
                         <label className="text-xs font-bold text-slate-600">
@@ -1783,7 +2181,8 @@ export default function App() {
                         </select>
                       </div>
                     </div>
-                    <div className="grid grid-cols-2 gap-3">
+
+                    <div className="grid sm:grid-cols-2 gap-3">
                       <div>
                         <label className="text-xs font-bold text-slate-600">
                           WhatsApp Familiar (con 569)
@@ -1795,49 +2194,41 @@ export default function App() {
                         />
                       </div>
                       <div>
-                        <label className="text-xs font-bold text-slate-600">PIN Admin</label>
+                        <label className="text-xs font-bold text-slate-600">
+                          URL Video MP4 Opcional
+                        </label>
                         <input
-                          value={config.adminPin}
-                          onChange={(e) => setConfig({ ...config, adminPin: e.target.value })}
+                          placeholder="https://.../recorrido.mp4"
+                          value={config.videoUrl}
+                          onChange={(e) => setConfig({ ...config, videoUrl: e.target.value })}
                           className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1"
                         />
                       </div>
-                    </div>
-                    <div>
-                      <label className="text-xs font-bold text-slate-600">
-                        URL Video MP4 Opcional (para Estación 1)
-                      </label>
-                      <input
-                        placeholder="https://.../recorrido.mp4"
-                        value={config.videoUrl}
-                        onChange={(e) => setConfig({ ...config, videoUrl: e.target.value })}
-                        className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1"
-                      />
                     </div>
 
                     <button
                       onClick={() =>
                         persistConfig(
                           config,
-                          `Ficha guardada en Neon: Estado "${config.status}", Canon ${formatCLP(
+                          `Actualizó ubicación ("${config.location}") y ficha (${formatCLP(
                             config.price
-                          )}.`
+                          )}).`
                         )
                       }
                       className="w-full py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs sm:text-sm cursor-pointer"
                     >
-                      Guardar Ficha en Neon
+                      Guardar Ubicación y Ficha en Neon
                     </button>
                   </div>
 
-                  <div className="lg:col-span-6 bg-white rounded-3xl p-6 border border-stone-200 space-y-4">
-                    <div className="flex items-center justify-between">
-                      <h3 className="font-extrabold text-lg text-slate-900">
-                        Texto Listo para Facebook Marketplace
+                  <div className="lg:col-span-5 bg-white rounded-3xl p-6 border border-stone-200 space-y-4 self-start">
+                    <div className="flex items-center justify-between gap-2">
+                      <h3 className="font-extrabold text-base text-slate-900">
+                        Anuncio Facebook Marketplace
                       </h3>
                       <button
                         onClick={() => copyText('fb', fbMarketplaceCopy)}
-                        className="px-3.5 py-2 rounded-xl bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                        className="px-3.5 py-2 rounded-xl bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer shrink-0"
                       >
                         {copiedKey === 'fb' ? (
                           <>
@@ -1845,7 +2236,7 @@ export default function App() {
                           </>
                         ) : (
                           <>
-                            <Copy className="w-4 h-4" /> Copiar Anuncio
+                            <Copy className="w-4 h-4" /> Copiar
                           </>
                         )}
                       </button>
@@ -1857,30 +2248,221 @@ export default function App() {
                 </div>
               )}
 
-              {/* TAB 5: LOG ADMIN EN NEON (`portal_admin_logs`) */}
+              {/* TAB 5: CONTROL DE ACCESOS POR CORREO (`portal_admins`) */}
+              {adminTab === 'access' && (
+                <div className="grid lg:grid-cols-12 gap-6">
+                  <div className="lg:col-span-7 bg-white rounded-3xl p-6 border border-stone-200 space-y-4">
+                    <div>
+                      <h3 className="font-extrabold text-lg text-slate-900">
+                        Correos Autorizados (`portal_admins`)
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-0.5">
+                        Solo estos correos pueden entrar al panel familiar. Cada usuario tiene su propia clave independiente.
+                      </p>
+                    </div>
+
+                    <div className="space-y-3">
+                      {adminsList.map((adm) => {
+                        const isMe = adm.email === currentAdmin?.email;
+                        return (
+                          <div
+                            key={adm.email}
+                            className="p-4 rounded-2xl bg-stone-50 border border-stone-200 space-y-3"
+                          >
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                              <div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <p className="font-bold text-sm text-slate-900">{adm.name}</p>
+                                  <span className="px-2 py-0.5 rounded-md bg-white border border-stone-200 text-[11px] font-semibold text-slate-700">
+                                    {adm.role}
+                                  </span>
+                                  <span
+                                    className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                                      adm.active
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : 'bg-rose-100 text-rose-800'
+                                    }`}
+                                  >
+                                    {adm.active ? 'Activo' : 'Suspendido'}
+                                  </span>
+                                  {isMe && (
+                                    <span className="px-2 py-0.5 rounded-full bg-slate-900 text-white text-[10px] font-bold">
+                                      Tu sesión actual
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="text-xs font-mono text-emerald-800 mt-0.5">
+                                  {adm.email}
+                                </p>
+                                <p className="text-[11px] text-slate-400 mt-0.5">
+                                  Último ingreso: {formatDateTime(adm.lastLogin)}
+                                </p>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  onClick={() => {
+                                    setPasswordEditEmail(
+                                      passwordEditEmail === adm.email ? null : adm.email
+                                    );
+                                    setPasswordEditValue('');
+                                  }}
+                                  className="px-3 py-1.5 rounded-xl bg-white border border-stone-300 hover:bg-stone-100 text-xs font-semibold cursor-pointer"
+                                >
+                                  Cambiar clave
+                                </button>
+
+                                {!isMe && (
+                                  <>
+                                    <button
+                                      onClick={() => handleToggleAdmin(adm)}
+                                      className="px-3 py-1.5 rounded-xl bg-white border border-stone-300 hover:bg-stone-100 text-xs font-semibold cursor-pointer"
+                                    >
+                                      {adm.active ? 'Suspender' : 'Reactivar'}
+                                    </button>
+                                    <button
+                                      onClick={() => handleDeleteAdmin(adm.email)}
+                                      className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
+                                      title="Revocar acceso"
+                                    >
+                                      <Trash2 className="w-4 h-4" />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+
+                            {passwordEditEmail === adm.email && (
+                              <div className="flex items-center gap-2 pt-2 border-t border-stone-200">
+                                <input
+                                  type="password"
+                                  placeholder={`Nueva clave personal para ${adm.email}`}
+                                  value={passwordEditValue}
+                                  onChange={(e) => setPasswordEditValue(e.target.value)}
+                                  className="flex-1 px-3 py-2 rounded-xl border border-stone-300 text-xs bg-white"
+                                />
+                                <button
+                                  onClick={() => handleChangeAdminPassword(adm)}
+                                  className="px-3.5 py-2 rounded-xl bg-emerald-700 text-white text-xs font-bold cursor-pointer"
+                                >
+                                  Guardar Clave
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="lg:col-span-5 bg-white rounded-3xl p-6 border border-stone-200 space-y-4 self-start">
+                    <h3 className="font-extrabold text-base text-slate-900 flex items-center gap-2">
+                      <UserPlus className="w-4 h-4 text-emerald-700" />
+                      Autorizar Nuevo Correo
+                    </h3>
+                    <p className="text-xs text-slate-500">
+                      Agrega a otro integrante de la familia asignándole un correo específico y su clave inicial.
+                    </p>
+
+                    <form onSubmit={handleAddOrUpdateAdmin} className="space-y-3">
+                      <div>
+                        <label className="text-xs font-bold text-slate-600">
+                          Correo Electrónico *
+                        </label>
+                        <input
+                          type="email"
+                          required
+                          placeholder="familiar@gmail.com"
+                          value={newAdminForm.targetEmail}
+                          onChange={(e) =>
+                            setNewAdminForm({ ...newAdminForm, targetEmail: e.target.value })
+                          }
+                          className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="text-xs font-bold text-slate-600">
+                          Nombre y Apellido *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          placeholder="Ej: Rodrigo Venegas"
+                          value={newAdminForm.name}
+                          onChange={(e) =>
+                            setNewAdminForm({ ...newAdminForm, name: e.target.value })
+                          }
+                          className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="text-xs font-bold text-slate-600">Rol</label>
+                        <select
+                          value={newAdminForm.role}
+                          onChange={(e) =>
+                            setNewAdminForm({ ...newAdminForm, role: e.target.value })
+                          }
+                          className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1 bg-white"
+                        >
+                          <option value="Propietaria / Admin">Propietaria / Admin</option>
+                          <option value="Administrador">Administrador</option>
+                          <option value="Admin Familiar">Admin Familiar</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="text-xs font-bold text-slate-600">
+                          Clave Personal Inicial *
+                        </label>
+                        <input
+                          type="password"
+                          required
+                          placeholder="Asignar clave..."
+                          value={newAdminForm.password}
+                          onChange={(e) =>
+                            setNewAdminForm({ ...newAdminForm, password: e.target.value })
+                          }
+                          className="w-full px-3 py-2 rounded-xl border border-stone-300 text-sm mt-1"
+                        />
+                      </div>
+
+                      <button
+                        type="submit"
+                        className="w-full py-3 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-bold cursor-pointer"
+                      >
+                        Guardar Correo en Lista Blanca
+                      </button>
+                    </form>
+                  </div>
+                </div>
+              )}
+
+              {/* TAB 6: LOG ADMIN EN NEON */}
               {adminTab === 'logs' && (
                 <div className="bg-white rounded-3xl p-6 border border-stone-200 space-y-5">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
                       <h3 className="font-extrabold text-lg text-slate-900 flex items-center gap-2">
                         <Activity className="w-5 h-5 text-emerald-700" />
-                        Bitácora `portal_admin_logs` (Neon Postgres)
+                        Bitácora `portal_admin_logs` por Correo
                       </h3>
                       <p className="text-xs text-slate-500">
-                        Registro permanente de pruebas, cargas de fotos, accesos de administrador y contratos.
+                        Audita qué correo ingresó, intentos bloqueados de terceros y cambios en la propiedad.
                       </p>
                     </div>
 
                     <button
                       onClick={() =>
                         appendAdminLog(
-                          'TEST_NEON_SQL',
-                          `Evento de prueba insertado manualmente (${uploadedCount}/10 fotos activas).`
+                          'VERIFICACION_ADMIN',
+                          `Prueba de bitácora registrada por ${currentAdmin?.email}.`
                         )
                       }
                       className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer self-start"
                     >
-                      + Insertar Log de Prueba en Neon
+                      + Registrar Evento de Prueba
                     </button>
                   </div>
 
@@ -1892,10 +2474,17 @@ export default function App() {
                       >
                         <div className="space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
-                            <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 font-bold">
+                            <span
+                              className={`px-2 py-0.5 rounded-md font-bold ${
+                                String(item.action).includes('BLOQUEADO') ||
+                                String(item.action).includes('INCORRECTA')
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : 'bg-emerald-100 text-emerald-900'
+                              }`}
+                            >
                               {item.action}
                             </span>
-                            <span className="font-bold text-slate-800">{item.actor}</span>
+                            <span className="font-bold font-mono text-slate-800">{item.actor}</span>
                             <span className="text-slate-400">· {formatDateTime(item.createdAt)}</span>
                           </div>
                           <p className="text-slate-600">{item.detail}</p>
