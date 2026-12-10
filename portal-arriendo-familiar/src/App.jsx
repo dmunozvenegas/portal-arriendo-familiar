@@ -1,16 +1,4 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { initializeApp, getApps } from 'firebase/app';
-import { getAuth, signInAnonymously } from 'firebase/auth';
-import {
-  getFirestore,
-  doc,
-  setDoc,
-  onSnapshot,
-  collection,
-  addDoc,
-  updateDoc,
-  deleteDoc
-} from 'firebase/firestore';
 import {
   Home,
   Play,
@@ -37,47 +25,16 @@ import {
   Lock,
   Unlock,
   Trash2,
-  Info,
   Calendar,
   Activity,
-  Cloud,
+  Database,
   HardDrive,
-  UserCheck
+  UserCheck,
+  RefreshCw
 } from 'lucide-react';
 
 // ============================================================================
-// 1. CONFIGURACIÓN DE FIREBASE (Almacenamiento definitivo en la nube)
-// ============================================================================
-const firebaseConfig = {
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || '',
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || '',
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || '',
-  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || '',
-  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '',
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || ''
-};
-
-const isFirebaseReady = Boolean(
-  firebaseConfig.apiKey &&
-  !firebaseConfig.apiKey.includes('PEGA_AQUI') &&
-  firebaseConfig.projectId
-);
-
-let db = null;
-let auth = null;
-
-if (isFirebaseReady) {
-  try {
-    const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
-    auth = getAuth(app);
-    db = getFirestore(app);
-  } catch (e) {
-    console.warn('Usando modo local mientras se configura Firebase:', e);
-  }
-}
-
-// ============================================================================
-// 2. FOTOS REALES, TOUR INTERACTIVO Y LOG ADMIN DE PRUEBA INICIAL
+// 1. DATOS DE LAS 10 FOTOS REALES Y 6 ESTACIONES DEL TOUR INTERACTIVO
 // ============================================================================
 const PHOTO_SLOTS = [
   {
@@ -250,8 +207,8 @@ const INITIAL_TEST_LOGS = [
     id: 'log_seed_prueba',
     action: 'LOG_ADMIN_PRUEBA',
     actor: 'admin.familia (Prueba)',
-    detail: 'Registro inicial de prueba activo. Toda carga de fotografías, edición de ficha y gestión de contratos quedará auditada aquí.',
-    storage: isFirebaseReady ? 'Definitivo (Firebase Cloud)' : 'Local (Navegador)',
+    detail: 'Registro inicial de prueba activo. Al conectar DATABASE_URL de Neon en Vercel, todos los eventos y fotos quedan almacenados en PostgreSQL.',
+    storage: 'Local (Esperando Neon)',
     createdAt: Date.now()
   }
 ];
@@ -299,9 +256,8 @@ const formatDateTime = (ts) =>
   new Intl.DateTimeFormat('es-CL', {
     dateStyle: 'short',
     timeStyle: 'medium'
-  }).format(new Date(ts || Date.now()));
+  }).format(new Date(Number(ts) || Date.now()));
 
-// Compresor seguro para que cada foto quede bajo 250 KB y se guarde siempre en Firestore
 const compressImageFile = (file) =>
   new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -315,9 +271,9 @@ const compressImageFile = (file) =>
         canvas.height = Math.round(img.height * scale);
         const ctx = canvas.getContext('2d');
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        let dataUrl = canvas.toDataURL('image/jpeg', 0.74);
-        if (dataUrl.length > 700000) {
-          dataUrl = canvas.toDataURL('image/jpeg', 0.55);
+        let dataUrl = canvas.toDataURL('image/jpeg', 0.75);
+        if (dataUrl.length > 750000) {
+          dataUrl = canvas.toDataURL('image/jpeg', 0.58);
         }
         resolve(dataUrl);
       };
@@ -328,8 +284,24 @@ const compressImageFile = (file) =>
     reader.readAsDataURL(file);
   });
 
+async function callNeonApi(payload) {
+  const res = await fetch('/api/portal', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  const contentType = res.headers.get('content-type') || '';
+  if (!res.ok || !contentType.includes('application/json')) {
+    throw new Error('API Neon no disponible en este entorno');
+  }
+  return res.json();
+}
+
 export default function App() {
   const [view, setView] = useState('public');
+  const [neonConnected, setNeonConnected] = useState(false);
+  const [loadingCloud, setLoadingCloud] = useState(true);
+
   const [adminUnlocked, setAdminUnlocked] = useState(
     () => localStorage.getItem('arriendo_admin_session') === 'active'
   );
@@ -385,83 +357,58 @@ export default function App() {
   const [savedToast, setSavedToast] = useState('');
   const bulkInputRef = useRef(null);
 
-  // Sincronización permanente con Firebase Cloud
+  // Cargar datos reales desde Neon Serverless Postgres
+  const fetchFromNeon = async () => {
+    setLoadingCloud(true);
+    try {
+      const res = await fetch('/api/portal');
+      const contentType = res.headers.get('content-type') || '';
+      if (!res.ok || !contentType.includes('application/json')) {
+        setNeonConnected(false);
+        setLoadingCloud(false);
+        return;
+      }
+
+      const data = await res.json();
+      if (!data.connected) {
+        setNeonConnected(false);
+        setLoadingCloud(false);
+        return;
+      }
+
+      setNeonConnected(true);
+
+      if (data.config) {
+        const mergedConfig = { ...DEFAULT_CONFIG, ...data.config };
+        setConfig(mergedConfig);
+        localStorage.setItem('arriendo_config', JSON.stringify(mergedConfig));
+      }
+      if (data.contract) {
+        const mergedContract = { ...DEFAULT_CONTRACT, ...data.contract };
+        setContract(mergedContract);
+        localStorage.setItem('arriendo_contract', JSON.stringify(mergedContract));
+      }
+      if (data.photos && Object.keys(data.photos).length > 0) {
+        setPhotos(data.photos);
+        try {
+          localStorage.setItem('arriendo_photos', JSON.stringify(data.photos));
+        } catch {}
+      }
+      if (Array.isArray(data.leads)) {
+        setLeads(data.leads);
+      }
+      if (Array.isArray(data.logs) && data.logs.length > 0) {
+        setAdminLogs(data.logs);
+      }
+    } catch {
+      setNeonConnected(false);
+    } finally {
+      setLoadingCloud(false);
+    }
+  };
+
   useEffect(() => {
-    if (!isFirebaseReady || !db || !auth) return;
-    let unsubConfig = () => {};
-    let unsubPhotos = () => {};
-    let unsubLeads = () => {};
-    let unsubContract = () => {};
-    let unsubLogs = () => {};
-
-    signInAnonymously(auth)
-      .then(() => {
-        unsubConfig = onSnapshot(doc(db, 'portal_arriendo', 'config'), (snap) => {
-          if (snap.exists()) {
-            const cloudConfig = { ...DEFAULT_CONFIG, ...snap.data() };
-            setConfig(cloudConfig);
-            localStorage.setItem('arriendo_config', JSON.stringify(cloudConfig));
-          }
-        });
-
-        unsubContract = onSnapshot(doc(db, 'portal_arriendo', 'contract'), (snap) => {
-          if (snap.exists()) {
-            const cloudContract = { ...DEFAULT_CONTRACT, ...snap.data() };
-            setContract(cloudContract);
-            localStorage.setItem('arriendo_contract', JSON.stringify(cloudContract));
-          }
-        });
-
-        unsubPhotos = onSnapshot(collection(db, 'portal_arriendo_fotos'), (snap) => {
-          const map = {};
-          snap.forEach((d) => {
-            if (d.data()?.dataUrl) {
-              map[d.id] = d.data().dataUrl;
-            }
-          });
-          if (Object.keys(map).length > 0) {
-            setPhotos(map);
-            try {
-              localStorage.setItem('arriendo_photos', JSON.stringify(map));
-            } catch {}
-          }
-        });
-
-        unsubLeads = onSnapshot(collection(db, 'portal_arriendo_consultas'), (snap) => {
-          const list = [];
-          snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
-          list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-          setLeads(list);
-        });
-
-        unsubLogs = onSnapshot(collection(db, 'portal_arriendo_logs'), (snap) => {
-          const list = [];
-          snap.forEach((d) => list.push({ id: d.id, ...d.data() }));
-          list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-          if (list.length > 0) {
-            setAdminLogs(list);
-            localStorage.setItem('arriendo_admin_logs', JSON.stringify(list.slice(0, 50)));
-          } else {
-            // Si la colección está vacía, sembrar el log admin de prueba en la nube
-            addDoc(collection(db, 'portal_arriendo_logs'), {
-              action: 'LOG_ADMIN_PRUEBA',
-              actor: 'admin.familia (Prueba)',
-              detail: 'Conexión definitiva establecida con Firebase Cloud. Bitácora admin operativa.',
-              storage: 'Definitivo (Firebase Cloud)',
-              createdAt: Date.now()
-            });
-          }
-        });
-      })
-      .catch((err) => console.warn('Error Auth Firebase:', err));
-
-    return () => {
-      unsubConfig();
-      unsubPhotos();
-      unsubLeads();
-      unsubContract();
-      unsubLogs();
-    };
+    fetchFromNeon();
   }, []);
 
   useEffect(() => {
@@ -473,27 +420,30 @@ export default function App() {
     return () => clearInterval(timer);
   }, [isAutoPlaying]);
 
-  // Función central para escribir en el Log Admin (Nube + Local)
+  // Guardar registro en tabla portal_admin_logs de Neon
   const appendAdminLog = async (action, detail, actorOverride) => {
     const entry = {
       action,
       actor: actorOverride || currentAdminActor || 'admin.familia',
       detail,
-      storage: isFirebaseReady ? 'Definitivo (Firebase Cloud)' : 'Local (Este Navegador)',
+      storage: neonConnected ? 'Definitivo (Neon Postgres)' : 'Local (Este Navegador)',
       createdAt: Date.now()
     };
 
-    if (isFirebaseReady && db) {
+    if (neonConnected) {
       try {
-        await addDoc(collection(db, 'portal_arriendo_logs'), entry);
-        return;
+        const resp = await callNeonApi({ type: 'append_log', entry });
+        if (resp?.log) {
+          setAdminLogs((prev) => [resp.log, ...prev]);
+          return;
+        }
       } catch (err) {
-        console.warn('No se pudo guardar log en Firebase, usando respaldo local:', err);
+        console.warn('Respaldo local de log:', err);
       }
     }
 
     setAdminLogs((prev) => {
-      const updated = [{ id: `local_log_${Date.now()}`, ...entry }, ...prev].slice(0, 60);
+      const updated = [{ id: `local_log_${Date.now()}`, ...entry }, ...prev].slice(0, 80);
       localStorage.setItem('arriendo_admin_logs', JSON.stringify(updated));
       return updated;
     });
@@ -508,12 +458,12 @@ export default function App() {
   const persistConfig = async (nextConfig, logNote) => {
     setConfig(nextConfig);
     localStorage.setItem('arriendo_config', JSON.stringify(nextConfig));
-    if (isFirebaseReady && db) {
-      await setDoc(doc(db, 'portal_arriendo', 'config'), nextConfig, { merge: true });
+    if (neonConnected) {
+      await callNeonApi({ type: 'save_state', key: 'config', data: nextConfig });
     }
     if (logNote) {
       await appendAdminLog('FICHA_GUARDADA', logNote);
-      setSavedToast('Cambios guardados definitivamente');
+      setSavedToast('Ficha guardada definitivamente en Neon');
       setTimeout(() => setSavedToast(''), 3000);
     }
   };
@@ -521,21 +471,21 @@ export default function App() {
   const persistContract = async (nextContract, logNote) => {
     setContract(nextContract);
     localStorage.setItem('arriendo_contract', JSON.stringify(nextContract));
-    if (isFirebaseReady && db) {
-      await setDoc(doc(db, 'portal_arriendo', 'contract'), nextContract, { merge: true });
+    if (neonConnected) {
+      await callNeonApi({ type: 'save_state', key: 'contract', data: nextContract });
     }
     if (logNote) {
       await appendAdminLog('CONTRATO_ACTUALIZADO', logNote);
-      setSavedToast('Contrato actualizado');
+      setSavedToast('Contrato guardado en Neon');
       setTimeout(() => setSavedToast(''), 3000);
     }
   };
 
-  // Carga masiva y almacenamiento definitivo de las 10 fotos
+  // Subida masiva y guardado definitivo en tabla portal_photos de Neon
   const handleBulkUpload = async (e) => {
     const files = Array.from(e.target.files || []);
     if (!files.length) return;
-    setUploadingMsg(`Optimizando y almacenando ${files.length} foto(s)...`);
+    setUploadingMsg(`Optimizando y guardando ${files.length} foto(s) en Neon...`);
 
     const updated = { ...photos };
     const usedSlots = new Set();
@@ -561,13 +511,14 @@ export default function App() {
       totalKB += sizeKB;
       updated[targetSlot.id] = compressed;
 
-      if (isFirebaseReady && db) {
-        await setDoc(doc(db, 'portal_arriendo_fotos', targetSlot.id), {
-          dataUrl: compressed,
+      if (neonConnected) {
+        await callNeonApi({
+          type: 'save_photo',
+          slotId: targetSlot.id,
           slotLabel: targetSlot.label,
+          dataUrl: compressed,
           sizeKB,
-          updatedBy: currentAdminActor,
-          updatedAt: Date.now()
+          updatedBy: currentAdminActor
         });
       }
     }
@@ -579,22 +530,22 @@ export default function App() {
 
     await appendAdminLog(
       'FOTOS_ALMACENADAS',
-      `Se cargaron ${files.length} fotografía(s) (${totalKB} KB optimizados en total). Estado: ${
-        isFirebaseReady ? 'Guardadas definitivamente en Firebase Cloud' : 'Guardadas en memoria local del navegador'
+      `Se cargaron ${files.length} fotografía(s) (${totalKB} KB optimizados). Destino: ${
+        neonConnected ? 'Tabla portal_photos en Neon Postgres' : 'Memoria local del navegador'
       }.`
     );
 
     setUploadingMsg(
-      isFirebaseReady
-        ? `¡${files.length} foto(s) almacenadas definitivamente en la nube!`
-        : `¡${files.length} foto(s) cargadas en modo local! (Conecta Firebase en Vercel para nube pública)`
+      neonConnected
+        ? `¡${files.length} foto(s) almacenadas definitivamente en Neon Postgres!`
+        : `¡${files.length} foto(s) cargadas localmente! (Agrega DATABASE_URL en Vercel para Neon)`
     );
     setTimeout(() => setUploadingMsg(''), 4500);
   };
 
   const handleSingleSlotUpload = async (slotId, file) => {
     if (!file) return;
-    setUploadingMsg('Guardando imagen...');
+    setUploadingMsg('Guardando imagen en Neon...');
     const slot = PHOTO_SLOTS.find((s) => s.id === slotId);
     const compressed = await compressImageFile(file);
     const sizeKB = Math.round((compressed.length * 3) / 4 / 1024);
@@ -605,19 +556,20 @@ export default function App() {
       localStorage.setItem('arriendo_photos', JSON.stringify(updated));
     } catch {}
 
-    if (isFirebaseReady && db) {
-      await setDoc(doc(db, 'portal_arriendo_fotos', slotId), {
-        dataUrl: compressed,
+    if (neonConnected) {
+      await callNeonApi({
+        type: 'save_photo',
+        slotId,
         slotLabel: slot?.label || slotId,
+        dataUrl: compressed,
         sizeKB,
-        updatedBy: currentAdminActor,
-        updatedAt: Date.now()
+        updatedBy: currentAdminActor
       });
     }
 
     await appendAdminLog(
       'FOTO_INDIVIDUAL',
-      `Fotografía "${slot?.label || slotId}" reemplazada (${sizeKB} KB).`
+      `Fotografía "${slot?.label || slotId}" actualizada (${sizeKB} KB).`
     );
 
     setUploadingMsg('¡Fotografía almacenada!');
@@ -636,7 +588,7 @@ export default function App() {
       setPinInput('');
       await appendAdminLog(
         'LOGIN_ADMIN',
-        `Inicio de sesión exitoso en Panel Familiar con usuario "${actor}".`,
+        `Inicio de sesión en Panel Familiar con usuario "${actor}".`,
         actor
       );
     } else {
@@ -660,8 +612,11 @@ export default function App() {
       createdAt: Date.now()
     };
 
-    if (isFirebaseReady && db) {
-      await addDoc(collection(db, 'portal_arriendo_consultas'), newLead);
+    if (neonConnected) {
+      const resp = await callNeonApi({ type: 'create_lead', lead: newLead });
+      if (resp?.lead) {
+        setLeads((prev) => [resp.lead, ...prev]);
+      }
     } else {
       const updated = [{ id: `local_${Date.now()}`, ...newLead }, ...leads];
       setLeads(updated);
@@ -678,12 +633,12 @@ export default function App() {
   };
 
   const updateLead = async (id, patch, leadName = '') => {
-    if (isFirebaseReady && db && !String(id).startsWith('local_')) {
-      await updateDoc(doc(db, 'portal_arriendo_consultas', id), patch);
-    } else {
-      const updated = leads.map((l) => (l.id === id ? { ...l, ...patch } : l));
-      setLeads(updated);
-      localStorage.setItem('arriendo_leads', JSON.stringify(updated));
+    const updated = leads.map((l) => (l.id === id ? { ...l, ...patch } : l));
+    setLeads(updated);
+    localStorage.setItem('arriendo_leads', JSON.stringify(updated));
+
+    if (neonConnected && !String(id).startsWith('local_')) {
+      await callNeonApi({ type: 'update_lead', id, patch });
     }
     if (patch.stage) {
       await appendAdminLog(
@@ -694,12 +649,12 @@ export default function App() {
   };
 
   const removeLead = async (id, leadName = '') => {
-    if (isFirebaseReady && db && !String(id).startsWith('local_')) {
-      await deleteDoc(doc(db, 'portal_arriendo_consultas', id));
-    } else {
-      const updated = leads.filter((l) => l.id !== id);
-      setLeads(updated);
-      localStorage.setItem('arriendo_leads', JSON.stringify(updated));
+    const updated = leads.filter((l) => l.id !== id);
+    setLeads(updated);
+    localStorage.setItem('arriendo_leads', JSON.stringify(updated));
+
+    if (neonConnected && !String(id).startsWith('local_')) {
+      await callNeonApi({ type: 'delete_lead', id });
     }
     await appendAdminLog('CRM_ELIMINADO', `Consulta de "${leadName || id}" eliminada.`);
   };
@@ -846,7 +801,6 @@ export default function App() {
       {/* ===================================================================== */}
       {view === 'public' && (
         <main className="max-w-6xl mx-auto px-4 py-6 sm:py-10 space-y-12">
-          {/* HERO PRINCIPAL */}
           <section className="bg-white rounded-3xl p-6 sm:p-8 shadow-sm border border-stone-200 grid lg:grid-cols-12 gap-8 items-center">
             <div className="lg:col-span-7 space-y-4">
               <div className="flex flex-wrap items-center gap-2">
@@ -1312,7 +1266,7 @@ export default function App() {
       )}
 
       {/* ===================================================================== */}
-      {/* PANEL DE ADMINISTRACIÓN FAMILIAR + LOGIN Y LOG DE PRUEBA              */}
+      {/* PANEL DE ADMINISTRACIÓN FAMILIAR CONECTADO A NEON                     */}
       {/* ===================================================================== */}
       {view === 'admin' && (
         <main className="max-w-6xl mx-auto px-4 py-8">
@@ -1324,11 +1278,10 @@ export default function App() {
                 </div>
                 <h2 className="text-xl font-extrabold text-slate-900">Acceso Admin Familiar</h2>
                 <p className="text-xs text-slate-500">
-                  Inicia sesión para subir definitivamente las 10 fotografías y auditar el registro de cambios.
+                  Inicia sesión para almacenar las 10 fotos en Neon Postgres y consultar la bitácora de auditoría.
                 </p>
               </div>
 
-              {/* Tarjeta con credenciales de prueba listas */}
               <div className="p-3.5 rounded-2xl bg-stone-50 border border-stone-200 flex items-center justify-between gap-2 text-xs">
                 <div>
                   <p className="font-bold text-slate-800">Credenciales Admin de Prueba</p>
@@ -1385,28 +1338,37 @@ export default function App() {
             </div>
           ) : (
             <div className="space-y-6">
-              {/* Estado de Persistencia Definitiva y Sesión Activa */}
+              {/* Estado de Conexión con Neon Postgres */}
               <div
                 className={`p-4 rounded-2xl text-xs flex flex-wrap items-center justify-between gap-3 border ${
-                  isFirebaseReady
+                  neonConnected
                     ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
                     : 'bg-amber-50 border-amber-200 text-amber-900'
                 }`}
               >
                 <div className="flex items-center gap-2.5 font-medium">
-                  {isFirebaseReady ? (
-                    <Cloud className="w-4 h-4 text-emerald-700 shrink-0" />
+                  {neonConnected ? (
+                    <Database className="w-4 h-4 text-emerald-700 shrink-0" />
                   ) : (
                     <HardDrive className="w-4 h-4 text-amber-700 shrink-0" />
                   )}
                   <span>
-                    {isFirebaseReady
-                      ? 'Almacenamiento Definitivo Activo (Firebase Cloud): Las 10 fotos, consultas y el log quedan guardados permanentemente para todos.'
-                      : 'Almacenamiento Local de Prueba: Para que las fotos cargadas se vean definitivamente en otros celulares, agrega las variables VITE_FIREBASE_* en Vercel.'}
+                    {loadingCloud
+                      ? 'Verificando conexión con Neon Serverless Postgres...'
+                      : neonConnected
+                      ? 'Conectado a Neon Postgres: Las 10 fotos, interesados, contratos y el Log Admin se guardan definitivamente en tu base SQL.'
+                      : 'Modo Local Activo: Agrega tu variable DATABASE_URL de Neon en Vercel para activar el guardado definitivo en PostgreSQL.'}
                   </span>
                 </div>
 
-                <div className="flex items-center gap-3">
+                <div className="flex items-center gap-2.5">
+                  <button
+                    onClick={fetchFromNeon}
+                    className="px-2.5 py-1 rounded-lg bg-white/80 border border-stone-200 font-semibold text-slate-700 flex items-center gap-1 cursor-pointer hover:bg-white"
+                    title="Sincronizar con Neon"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" /> Sincronizar
+                  </button>
                   <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/80 border border-stone-200 font-bold text-slate-700">
                     <UserCheck className="w-3.5 h-3.5 text-emerald-700" /> {currentAdminActor}
                   </span>
@@ -1414,7 +1376,7 @@ export default function App() {
                     onClick={handleAdminLogout}
                     className="underline font-semibold cursor-pointer flex items-center gap-1"
                   >
-                    <Unlock className="w-3.5 h-3.5" /> Cerrar sesión
+                    <Unlock className="w-3.5 h-3.5" /> Salir
                   </button>
                 </div>
               </div>
@@ -1451,16 +1413,16 @@ export default function App() {
                 })}
               </div>
 
-              {/* TAB 1: CARGADOR DEFINITIVO DE LAS 10 FOTOS */}
+              {/* TAB 1: FOTOS EN NEON */}
               {adminTab === 'photos' && (
                 <div className="space-y-6">
                   <div className="bg-white rounded-3xl p-6 border-2 border-dashed border-emerald-400 text-center space-y-3">
                     <Upload className="w-10 h-10 text-emerald-700 mx-auto" />
                     <h3 className="font-extrabold text-lg text-slate-900">
-                      Carga Definitiva de las 10 Fotos de WhatsApp
+                      Carga Definitiva en Neon (`portal_photos`)
                     </h3>
                     <p className="text-xs sm:text-sm text-slate-600 max-w-xl mx-auto">
-                      Selecciona las 10 fotos juntas (`13.39.28` a `13.39.40`). Se comprimen bajo 250 KB cada una, se guardan permanentemente y se registra la operación en el <strong>Log Admin</strong>.
+                      Selecciona las 10 fotos juntas (`13.39.28` a `13.39.40`). Cada imagen se optimiza y se inserta como registro permanente en tu tabla PostgreSQL de Neon.
                     </p>
                     <input
                       ref={bulkInputRef}
@@ -1474,7 +1436,7 @@ export default function App() {
                       onClick={() => bulkInputRef.current?.click()}
                       className="px-6 py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-sm cursor-pointer shadow-sm"
                     >
-                      Seleccionar y Guardar las 10 Fotos
+                      Seleccionar y Guardar las 10 Fotos en Neon
                     </button>
                     {uploadingMsg && (
                       <p className="text-xs font-bold text-emerald-700 pt-1">{uploadingMsg}</p>
@@ -1501,8 +1463,8 @@ export default function App() {
                             }`}
                           >
                             {photos[slot.id]
-                              ? isFirebaseReady
-                                ? 'Guardada en Nube'
+                              ? neonConnected
+                                ? 'Guardada en Neon'
                                 : 'Guardada Local'
                               : 'Referencial'}
                           </span>
@@ -1510,7 +1472,7 @@ export default function App() {
                         <div className="flex items-center justify-between gap-2">
                           <div>
                             <p className="font-bold text-xs text-slate-900">{slot.label}</p>
-                            <p className="text-[11px] text-slate-400">Archivo: *{slot.matchKey}</p>
+                            <p className="text-[11px] text-slate-400">slot_id: {slot.id}</p>
                           </div>
                           <label className="px-2.5 py-1.5 rounded-lg bg-stone-100 hover:bg-stone-200 text-xs font-semibold cursor-pointer">
                             Cambiar
@@ -1534,9 +1496,9 @@ export default function App() {
                   {leads.length === 0 ? (
                     <div className="bg-white rounded-3xl p-10 text-center border border-stone-200 space-y-2">
                       <Users className="w-10 h-10 text-slate-400 mx-auto" />
-                      <h3 className="font-bold text-slate-800">Aún no hay consultas registradas</h3>
+                      <h3 className="font-bold text-slate-800">Aún no hay consultas en `portal_leads`</h3>
                       <p className="text-xs text-slate-500">
-                        Cada formulario enviado desde la vista pública quedará guardado aquí y en el Log Admin.
+                        Cada formulario enviado desde la vista pública se insertará automáticamente en Neon.
                       </p>
                     </div>
                   ) : (
@@ -1767,7 +1729,7 @@ export default function App() {
                       }
                       className="px-5 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
                     >
-                      Guardar Datos de Contrato Definitivamente
+                      Guardar Contrato en Neon
                     </button>
                   </div>
                 </div>
@@ -1857,14 +1819,14 @@ export default function App() {
                       onClick={() =>
                         persistConfig(
                           config,
-                          `Ficha actualizada: Estado "${config.status}", Canon ${formatCLP(
+                          `Ficha guardada en Neon: Estado "${config.status}", Canon ${formatCLP(
                             config.price
                           )}.`
                         )
                       }
                       className="w-full py-3 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs sm:text-sm cursor-pointer"
                     >
-                      Guardar Ficha Definitivamente
+                      Guardar Ficha en Neon
                     </button>
                   </div>
 
@@ -1895,30 +1857,30 @@ export default function App() {
                 </div>
               )}
 
-              {/* TAB 5: BITÁCORA / LOG ADMIN DE PRUEBA Y AUDITORÍA */}
+              {/* TAB 5: LOG ADMIN EN NEON (`portal_admin_logs`) */}
               {adminTab === 'logs' && (
                 <div className="bg-white rounded-3xl p-6 border border-stone-200 space-y-5">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div>
                       <h3 className="font-extrabold text-lg text-slate-900 flex items-center gap-2">
                         <Activity className="w-5 h-5 text-emerald-700" />
-                        Bitácora y Log Admin de Prueba
+                        Bitácora `portal_admin_logs` (Neon Postgres)
                       </h3>
                       <p className="text-xs text-slate-500">
-                        Historial permanente de fotos cargadas, accesos de administrador y cambios de estado.
+                        Registro permanente de pruebas, cargas de fotos, accesos de administrador y contratos.
                       </p>
                     </div>
 
                     <button
                       onClick={() =>
                         appendAdminLog(
-                          'TEST_PERSISTENCIA',
-                          `Prueba manual de guardado ejecutada correctamente (${uploadedCount}/10 fotos activas en este momento).`
+                          'TEST_NEON_SQL',
+                          `Evento de prueba insertado manualmente (${uploadedCount}/10 fotos activas).`
                         )
                       }
                       className="px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer self-start"
                     >
-                      + Registrar Evento de Prueba
+                      + Insertar Log de Prueba en Neon
                     </button>
                   </div>
 
@@ -1941,7 +1903,7 @@ export default function App() {
 
                         <span
                           className={`self-start sm:self-center px-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0 ${
-                            String(item.storage).includes('Firebase')
+                            String(item.storage).includes('Neon')
                               ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
                               : 'bg-amber-50 text-amber-800 border border-amber-200'
                           }`}
